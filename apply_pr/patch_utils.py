@@ -2,23 +2,124 @@
 from __future__ import unicode_literals
 
 import re
-import shlex
+from collections import namedtuple
 
 import six
 
 
-def _diff_paths(diff_header):
-    """Return normalized paths from a ``diff --git`` header."""
-    if six.PY2 and isinstance(diff_header, six.text_type):
-        diff_header = diff_header.encode('utf-8')
-    try:
-        parts = shlex.split(diff_header.strip())
-    except ValueError:
-        return []
-    if len(parts) != 4 or parts[:2] != ['diff', '--git']:
-        return []
-    return [path[2:] if path.startswith(('a/', 'b/')) else path
-            for path in parts[2:]]
+_GIT_ESCAPES = dict(zip(
+    (b'a', b'b', b't', b'n', b'v', b'f', b'r', b'\\', b'"'),
+    (b'\a', b'\b', b'\t', b'\n', b'\v', b'\f', b'\r', b'\\', b'"'),
+))
+_QUOTED_PATH = br'"(?:[^"\\]|\\.)*"'
+_SECTION = re.compile(br'^diff --git ', re.MULTILINE)
+_HUNK = re.compile(br'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+_INDEX = re.compile(br'^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: (\d+))?$')
+_MAIL_SHA = re.compile(br'\AFrom ([a-f0-9]{40}) ')
+
+Hunk = namedtuple('Hunk', 'number start old new removed')
+FilePatch = namedtuple('FilePatch', 'old_path new_path old_blob new_blob regular hunks')
+
+
+def git_path(raw, prefixed=False):
+    """Decode Git's C-quoted UTF-8 paths, including octal byte escapes."""
+    raw = raw.rstrip(b'\t')
+    if raw == b'/dev/null':
+        return None
+    if raw.startswith(b'"') and raw.endswith(b'"'):
+        def unescape(match):
+            value = match.group(1)
+            if len(value) == 3:
+                return bytes(bytearray([int(value, 8)]))
+            return _GIT_ESCAPES[value]
+
+        raw = re.sub(br'\\([0-7]{3}|.)', unescape, raw[1:-1])
+    if prefixed and raw.startswith((b'a/', b'b/')):
+        raw = raw[2:]
+    return raw.decode('utf-8')
+
+
+def _section_headers(section):
+    lines = section.split(b'\n')
+    first = lines[0][len(b'diff --git '):]
+    quoted = re.match(br'^(' + _QUOTED_PATH + br'|a/.*?) (' +
+                      _QUOTED_PATH + br'|b/.*)$', first)
+    paths = [None, None]
+    if quoted:
+        paths = [git_path(path, prefixed=True) for path in quoted.groups()]
+    # Git leaves spaces unquoted. For mode-only changes the two paths agree.
+    for boundary in re.finditer(br' b/', first):
+        if first[2:boundary.start()] == first[boundary.start() + 3:]:
+            paths = [git_path(first[:boundary.start()], prefixed=True)] * 2
+            break
+    blobs = [None, None]
+    regular = True
+    for index, line in enumerate(lines[1:], 1):
+        if line.startswith((b'@@', b'GIT binary patch', b'Binary files ')):
+            return paths, blobs, regular and line.startswith(b'@@ '), lines[index:]
+        for side, prefixes in enumerate(((b'--- ', b'rename from ', b'copy from '),
+                                         (b'+++ ', b'rename to ', b'copy to '))):
+            for prefix in prefixes:
+                if line.startswith(prefix):
+                    paths[side] = git_path(line[len(prefix):], prefixed=len(prefix) == 4)
+        if line.startswith(b'index '):
+            match = _INDEX.match(line)
+            if match:
+                blobs = list(match.groups()[:2])
+                if match.group(3):
+                    regular = regular and match.group(3).startswith(b'100')
+        elif b'mode ' in line:
+            regular = regular and line.split()[-1].startswith(b'100')
+    return paths, blobs, regular, []
+
+
+def _sections(content):
+    starts = [match.start() for match in _SECTION.finditer(content)]
+    return starts, zip(starts, starts[1:] + [len(content)])
+
+
+def _hunks(lines):
+    index = 0
+    while index < len(lines):
+        header = _HUNK.match(lines[index])
+        if not header:
+            break
+        start, old_count, _, new_count = header.groups()
+        counts = [int(old_count or 1), int(new_count or 1)]
+        old, new, removed = [], [], []
+        index += 1
+        while index < len(lines):
+            line = lines[index]
+            prefix = line[:1]
+            sides = {b' ': (0, 1), b'-': (0,), b'+': (1,)}.get(prefix)
+            if not any(counts) or not sides:
+                break
+            index += 1
+            missing_newline = (index < len(lines) and
+                               lines[index].startswith(b'\\ No newline'))
+            if prefix == b'-':
+                removed.append(int(start) + len(old))
+            for side in sides:
+                (old, new)[side].append(line[1:] + (b'' if missing_newline else b'\n'))
+                counts[side] -= 1
+            index += int(missing_newline)
+        if any(counts):
+            raise ValueError('Incomplete unified diff hunk')
+        yield int(start), old, new, tuple(removed)
+
+
+def parse_file_patches(content):
+    """Keep patch content as bytes so blob IDs and line endings stay exact."""
+    _, sections = _sections(content)
+    for start, end in sections:
+        paths, blobs, regular, lines = _section_headers(content[start:end])
+        hunks = [Hunk(number, *hunk) for number, hunk in enumerate(_hunks(lines), 1)]
+        yield FilePatch(*(paths + blobs + [regular, hunks]))
+
+
+def mail_patch_sha(content):
+    match = _MAIL_SHA.match(content)
+    return match.group(1).decode('ascii') if match else None
 
 
 def filter_patch_paths(content, skip_directory_pattern=None):
@@ -26,21 +127,18 @@ def filter_patch_paths(content, skip_directory_pattern=None):
     if not skip_directory_pattern:
         return content
     pattern = re.compile(skip_directory_pattern)
-    starts = [match.start() for match in re.finditer(
-        r'^diff --git ', content, re.MULTILINE
-    )]
+    data = content.encode('utf-8') if isinstance(content, six.text_type) else content
+    starts, sections = _sections(data)
     if not starts:
         return content
-    sections = [content[:starts[0]]]
-    for index, start in enumerate(starts):
-        end = starts[index + 1] if index + 1 < len(starts) else len(content)
-        sections.append(content[start:end])
-    kept = [sections[0]]
-    for section in sections[1:]:
-        header = section.splitlines()[0]
-        if not any(pattern.search(path) for path in _diff_paths(header)):
+    kept = [data[:starts[0]]]
+    for start, end in sections:
+        section = data[start:end]
+        paths, _, _, _ = _section_headers(section)
+        if not any(pattern.search(path) for path in paths if path is not None):
             kept.append(section)
-    return ''.join(kept)
+    filtered = b''.join(kept)
+    return filtered.decode('utf-8') if isinstance(content, six.text_type) else filtered
 
 
 def append_pr_url(content, pr_url):

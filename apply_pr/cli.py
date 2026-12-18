@@ -56,6 +56,10 @@ apply_pr_options = github_options + [
                  is_flag=True, default=False),
     click.option("--prs", help="Pull request to apply", default=''),
     click.option("--reject", help="Use reject to deploy diff", is_flag=True, default=False),
+    click.option(
+        "--conflict-suggestion", is_flag=True, default=False,
+        help="Suggest possible prerequisite pull requests when a patch conflicts.",
+    ),
     click.option("--skip-rolling-check", help="Allow to skip rolling branch check", is_flag=True, default=False),
     click.option("--exit-code-failure", help="If enabled, process will terminate with exit 1 if had some error", is_flag=True, default=False),
     click.option("--no-set-label", help="Don't set deployed label on PR", is_flag=True, default=False),
@@ -169,7 +173,7 @@ def apply_pr(
     auto_exit=True, force_name=None, re_deploy=False, as_diff=False, prs='',
     environ='pre', reject=False, skip_rolling_check=False, exit_code_failure=False,
     no_set_label=False, proxy=None, local_mode=False, squash=False,
-    skip_directory_pattern=None
+    skip_directory_pattern=None, conflict_suggestion=False,
 ):
     """
     Deploy a PR into a remote server via Fabric or a local checkout
@@ -235,6 +239,7 @@ def apply_pr(
         deploy_prs = [pr]
     results = []
     failed_prs = []
+    diagnostics = {'conflict_suggestion': True} if conflict_suggestion else {}
     for pr_dep in deploy_prs:
         click.echo(colors.yellow(
             u"https://github.com/{owner}/{repository}/pull/{pr_number}".format(
@@ -254,7 +259,8 @@ def apply_pr(
                 environment=environ, reject=reject,
                 skip_rolling_check=skip_rolling_check,
                 no_set_label=no_set_label,
-                skip_directory_pattern=skip_directory_pattern
+                skip_directory_pattern=skip_directory_pattern,
+                **diagnostics
             )
             result = {'local': local_result}
         else:
@@ -267,7 +273,8 @@ def apply_pr(
                 squash=squash,
                 environment=environ, reject=reject, skip_rolling_check=skip_rolling_check,
                 no_set_label=no_set_label,
-                skip_directory_pattern=skip_directory_pattern
+                skip_directory_pattern=skip_directory_pattern,
+                **diagnostics
             )
         result_list = list(result.items())
         if not result_list[0][1]:

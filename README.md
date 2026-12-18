@@ -118,6 +118,69 @@ sastre deploy --pr 123 --local --src /srv/src --environ test
 
 `--local` cannot be combined with `--host` or `--proxy`.
 
+### Pull request suggestions after a patch conflict
+
+Enable `--conflict-suggestion` to investigate an unsuccessful deployment. It
+works with both patch series and `--as-diff`, locally and over SSH. The flag is
+off by default.
+
+```console
+sastre deploy --pr 10600 --local --src /srv/src --environ pre --conflict-suggestion
+sastre deploy --pr 10600 --host deploy@example.net --src /srv/src --environ pre --as-diff --conflict-suggestion
+```
+
+Sastre captures the failing hunks and the target contents before aborting
+`git am` or restoring a remote stash. With `--reject`, a read-only check
+captures the affected contents before Git can apply part of the diff. The
+GitHub analysis runs from the Sastre machine after the usual failure handling,
+using the existing authentication.
+
+The analysis validates the patch's expected file contents against pinned
+revisions. It aligns the expected lines with the target and looks up the
+commits responsible for missing lines using GitHub blame. For missing paths and
+obsolete or incompatible blocks, it checks a bounded file history for commits
+that explain the difference. Content comparisons also work when Sastre applied
+an earlier PR under different commit SHAs.
+
+| Confidence | Evidence |
+| --- | --- |
+| **HIGH** | The PR introduced missing lines required by a failed hunk, or introduced the required content at a missing path. |
+| **MEDIUM** | Before-and-after content or path history connects the PR to the conflicting block. |
+| **LOW** | Sharing a file alone is insufficient evidence, so these PRs are omitted. |
+
+```text
+Possible missing dependencies:
+#10500 - Refactor pricelist import (merged)
+https://github.com/gisce/erp/pull/10500
+Confidence: HIGH
+File: addons/pricelist_from_file.py:269-273
+Reason: Introduces 3 missing preimage line(s).
+Commits: abc123456789
+No additional pull requests have been applied.
+```
+
+PRs are ranked by evidence. An open PR is identified as open. Sastre does not
+apply suggestions, verify a deployment sequence, or produce a `--prs` command.
+An error or limit during analysis is reported as incomplete, with any
+suggestions already found. A completed search with insufficient evidence reports
+`No reliable pull request dependencies found.`
+
+Each captured conflict is limited to five files and 15 hunks. The analysis
+captures up to three conflicts, examines at most six history entries per path
+and revision, and displays up to eight suggestions. It accepts patches up to
+2 MiB and files up to 256 KiB and 4,000 lines. A deployment has a diagnostic
+budget of 36 HTTP requests and 35 seconds after capture. An in-flight GitHub
+request can continue until the client's 30-second timeout.
+
+Blame tracks the surviving lines of a file. Deleted code, ambiguous repeated
+blocks, divergent client changes, and renames without matching content may
+remain unattributed. Binary, symlink, and metadata-only conflicts are
+unsupported. A matching blob at a different target path is only a possible
+rename. For `--as-diff`, Sastre requires enough export metadata and matching
+blob IDs to corroborate the analyzed file. A changed PR or GitHub limitation can
+prevent that check or prevent attribution, including unavailable blame and
+truncated pull request commit histories.
+
 ### Relevant deploy options
 
 Run `sastre deploy --help` for the authoritative full option list. Common
@@ -130,6 +193,7 @@ options include:
 | `--force-hostname NAME` | Override the hostname recorded in GitHub. |
 | `--re-deploy` | Resume from the last successful deployment commit. |
 | `--skip-directory-pattern REGEX` | Exclude matching paths from patches or diffs. |
+| `--conflict-suggestion` | Suggest possible prerequisite PRs after a patch conflict. |
 | `--skip-rolling-check` | Bypass the target rolling-branch check. |
 | `--no-set-label` | Do not add the deployed environment label to the PR. |
 | `--exit-code-failure` | Exit with status 1 when one of multiple PRs fails. |
