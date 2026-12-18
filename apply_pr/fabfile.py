@@ -12,6 +12,7 @@ import io
 import re
 import pprint
 
+from base64 import b64decode
 import six
 from fabric.api import local, run, cd, put, settings, abort, sudo, hide, task, env, prefix
 from fabric.operations import open_shell, prompt
@@ -35,6 +36,7 @@ else:
 from collections import OrderedDict
 
 from apply_pr.patch_utils import append_pr_url, filter_patch_paths
+from apply_pr.conflict_suggestion import Checkout, ConflictSuggestions, DiffRefs
 from apply_pr.exceptions import ApplyError
 from apply_pr.console import (
     as_text, console_message, log_error, print_message as _print_message,
@@ -94,6 +96,26 @@ def _sudo_checked(command, sudo_user='erp', action='Remote command'):
             )
         )
     return result
+
+
+def _diagnostic_checkout(sudo_user):
+    def execute(args):
+        command = ' '.join(shlex_quote(arg) for arg in args)
+        # Fabric captures text. Encode stdout (including patch/file bytes) on
+        # the remote host, with an explicit exit status inside the envelope.
+        with settings(warn_only=True), hide('output', 'warnings', 'running'):
+            result = sudo(
+                "printf '\\nSASTRE-READ\\n'; "
+                "{{ {} 2>&1; printf '\\n%d\\n' \"$?\"; }} | base64".format(command),
+                user=sudo_user, pty=False, combine_stderr=False,
+            )
+        if result.failed:
+            return result.return_code, b''
+        data = b64decode(as_text(result).rsplit('SASTRE-READ\n', 1)[1].encode('ascii'))
+        output, status = data[:-1].rsplit(b'\n', 1)
+        return int(status), output
+
+    return Checkout(execute)
 
 
 def get_info_from_url(pr):
@@ -164,7 +186,8 @@ def upload_patches(
 @task
 def apply_remote_diff(pr_number, src='/home/erp/src', repository='erp',
                       sudo_user='erp', reject=False, owner='gisce',
-                      from_commit=None, to_commit=None
+                      from_commit=None, to_commit=None, suggestions=None,
+                      github_repository=None,
 ):
     with settings(sudo_user=sudo_user):
         with cd("{}/{}".format(src, repository)):
@@ -184,7 +207,7 @@ def apply_remote_diff(pr_number, src='/home/erp/src', repository='erp',
             message = github_diff_url(
                 pr_number,
                 owner=owner,
-                repository=repository,
+                repository=github_repository or repository,
                 from_commit=from_commit,
                 to_commit=to_commit,
             )
@@ -193,13 +216,14 @@ def apply_remote_diff(pr_number, src='/home/erp/src', repository='erp',
                 reject=reject,
                 message=message,
                 sudo_user=sudo_user,
+                suggestions=suggestions,
             )
 
 
 @task
 def apply_remote_patches(
     name, from_patch=0, src='/home/erp/src', repository='erp', sudo_user='erp',
-    auto_exit=True, squash=False
+    auto_exit=True, squash=False, suggestions=None,
 ):
     from_commit = None
     if isinstance(from_patch, string_types) and len(from_patch) == 40:
@@ -235,7 +259,7 @@ def apply_remote_patches(
                 previous_head = None
                 if squash:
                     previous_head = sudo("git rev-parse HEAD").strip()
-                git_am = GitApplier(patches_to_apply)
+                git_am = GitApplier(patches_to_apply, suggestions, sudo_user)
                 if auto_exit:
                     git_am.auto_exit = True
                 git_am.run()
@@ -258,7 +282,8 @@ class GitHubException(Exception):
 class PatchApplier(object):
 
     @staticmethod
-    def apply(diff, stash=True, reject=False, message=None, sudo_user='erp'):
+    def apply(diff, stash=True, reject=False, message=None, sudo_user='erp',
+              suggestions=None):
         old_prefix = env.sudo_prefix
         env.sudo_prefix = "sudo -H -S -p '%(sudo_prompt)s' "
         stashed = False
@@ -277,6 +302,10 @@ class PatchApplier(object):
                 'git rev-parse HEAD', sudo_user=sudo_user
             ).strip()
             _print_message(colors.green('Applying diff {}'.format(diff)))
+            before_reject = (
+                suggestions.before_reject(_diagnostic_checkout(sudo_user), diff)
+                if reject and suggestions else None
+            )
             try:
                 _sudo_checked(
                     'git apply {}{}'.format(
@@ -285,6 +314,10 @@ class PatchApplier(object):
                     sudo_user=sudo_user,
                 )
             except ApplyError as error:
+                if suggestions:
+                    suggestions.capture_diff(
+                        _diagnostic_checkout(sudo_user), as_text(error), diff, before_reject,
+                    )
                 if not reject:
                     raise
                 _print_message(colors.yellow('Some rejects ...\n{}'.format(as_text(error))))
@@ -344,12 +377,14 @@ class PatchApplier(object):
 
 
 class GitApplier(object):
-    def __init__(self, patches):
+    def __init__(self, patches, suggestions=None, sudo_user='erp'):
         self.patches = patches
         self.pbar = tqdm(total=len(patches), desc='   Applying')
         self.clean = 0
         self.forced = 0
         self.auto_exit = 0
+        self.suggestions = suggestions
+        self.sudo_user = sudo_user
 
     def run(self):
         result = sudo(
@@ -371,12 +406,16 @@ class GitApplier(object):
                     "Need to configure git for this user\n"
                 )
                 raise GitHubException(result_text)
+            if self.suggestions:
+                self.suggestions.capture_am(_diagnostic_checkout(self.sudo_user), result_text)
             try:
                 raise WiggleException
             except WiggleException:
                 if self.auto_exit:
                     sudo("git am --abort")
                     logger.error('Aborting deploy and go back')
+                    if self.suggestions and self.suggestions.conflict:
+                        raise GitHubException(result_text)
                     raise GitHubException
                 prompt("Manual resolve...")
             finally:
@@ -557,7 +596,7 @@ def get_commits(pr_number, owner='gisce', repository='erp'):
 @task
 def export_diff_from_github(
     pr_number, owner='gisce', repository='erp', from_commit=None,
-    skip_directory_pattern=None
+    skip_directory_pattern=None, suggestions=None,
 ):
     try:
         local("mkdir -p %s" % 'deploy/patches')
@@ -577,7 +616,10 @@ def export_diff_from_github(
         from_commit = normalize_github_commit(
             from_commit, owner=owner, repository=repository
         )
-        pull_response = requests.get(url, headers=headers)
+        pull_response = requests.get(url, headers={
+            'Authorization': headers['Authorization'],
+            'Accept': 'application/vnd.github+json',
+        })
         if pull_response.status_code != 200:
             abort('Unable to get info from the pull request')
         to_commit = pull_response.json()['head']['sha']
@@ -594,7 +636,13 @@ def export_diff_from_github(
                     pr_number
                 )
             )
+        if suggestions:
+            base = compare_response.json().get('base_commit') or {}
+            base_sha = base.get('sha', from_commit) if isinstance(base, dict) else from_commit
+            suggestions.diff_refs = DiffRefs(base_sha, to_commit, None)
         url = compare_url
+    elif suggestions:
+        suggestions.diff_refs = suggestions.pull_refs
     r = requests.get(url, headers=headers)
     if r.status_code != 200:
         abort('Unable to export diff from GitHub')
@@ -607,7 +655,7 @@ def export_diff_from_github(
 @task
 def export_patches_from_github(
     pr_number, from_commit=None, owner='gisce', repository='erp',
-    skip_directory_pattern=None
+    skip_directory_pattern=None, suggestions=None,
 ):
     patch_folder = "deploy/patches/%s" % pr_number
     try:
@@ -618,6 +666,8 @@ def export_patches_from_github(
     tqdm.write('Exporting patches from GitHub')
     headers = {'Authorization': 'token %s' % github_config()['token']}
     commits = get_commits(pr_number, owner=owner, repository=repository)
+    if suggestions:
+        suggestions.own_commits = set(commit['sha'] for commit in commits)
     patch_headers = headers.copy()
     patch_headers['Accept'] = 'application/vnd.github.patch'
     patch_number = 0
@@ -660,7 +710,7 @@ def export_patches_from_github(
 
 @task
 def mark_to_deploy(
-    pr_number, hostname=False, owner='gisce', repository='erp'
+    pr_number, hostname=False, owner='gisce', repository='erp', suggestions=None,
 ):
     logger.info('Marking as deployed on GitHub')
     headers = {
@@ -672,6 +722,8 @@ def mark_to_deploy(
     )
     r = requests.get(url, headers=headers)
     pull = json.loads(r.text)
+    if suggestions:
+        suggestions.record_pull(pull)
     commit = pull['head']['sha']
     if not hostname:
         host = run("uname -n")
@@ -854,8 +906,10 @@ def apply_pr(
         sudo_user='erp', auto_exit=False, force_name=None, re_deploy=False,
         as_diff=False, environment='pro', reject=False,
         skip_rolling_check=False, no_set_label=False, squash=False,
-        skip_directory_pattern=None
+        skip_directory_pattern=None, conflict_suggestion=False,
 ):
+    suggestions = ConflictSuggestions(owner, repository, pr_number) if conflict_suggestion else None
+    tracking = {'suggestions': suggestions} if suggestions else {}
     diff_from_commit = None
     diff_to_commit = None
     if as_diff and from_commit:
@@ -891,7 +945,8 @@ def apply_pr(
     deploy_id = mark_to_deploy(pr_number,
                                hostname=hostname,
                                owner=owner,
-                               repository=repository)
+                               repository=repository,
+                               **(tracking if as_diff else {}))
     if not deploy_id:
         _tqdm_write(colors.magenta(
             'No deploy id! you must mark the Pull Request manually'
@@ -913,9 +968,10 @@ def apply_pr(
                     pr_number, owner=owner, repository=repository,
                     from_commit=diff_from_commit,
                     skip_directory_pattern=skip_directory_pattern,
+                    **tracking
                 )
                 upload_diff(
-                    pr_number, src=src, repository=repository,
+                    pr_number, src=src, repository=repository_name,
                     sudo_user=sudo_user
                 )
             else:
@@ -923,7 +979,8 @@ def apply_pr(
                                            from_commit,
                                            owner=owner,
                                            repository=repository,
-                                           skip_directory_pattern=skip_directory_pattern)
+                                           skip_directory_pattern=skip_directory_pattern,
+                                           **tracking)
                 upload_patches(pr_number,
                                from_commit,
                                src=src,
@@ -937,9 +994,10 @@ def apply_pr(
             _tqdm_write(colors.yellow("Applying diff \U0001F648"))
             check_am_session(src=src, repository=repository_name)
             result = apply_remote_diff(
-                pr_number, src=src, repository=repository, sudo_user=sudo_user,
+                pr_number, src=src, repository=repository_name, sudo_user=sudo_user,
                 reject=reject, owner=owner, from_commit=diff_from_commit,
-                to_commit=diff_to_commit,
+                to_commit=diff_to_commit, github_repository=repository,
+                **tracking
             )
         else:
             if from_commit:
@@ -956,6 +1014,7 @@ def apply_pr(
                 sudo_user=sudo_user,
                 auto_exit=auto_exit,
                 squash=squash,
+                **tracking
             )
         mark_deploy_status(deploy_id,
                            state='success',
@@ -980,6 +1039,8 @@ def apply_pr(
         except Exception as status_error:
             log_error(logger, status_error, prefix='Could not mark deployment as failed: ')
         _tqdm_write(colors.red("Deploy failure \U0001F680"))
+        if suggestions:
+            suggestions.report()
         return False
 
 
