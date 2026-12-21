@@ -866,12 +866,128 @@ class GitFixture(unittest.TestCase):
         self.assertEqual(b'after\n', read(self.target, PATH))
 
     def test_am_deletion_of_untracked_file_is_an_index_mismatch(self):
-        os.unlink(os.path.join(self.upstream, PATH))
-        head = commit(self.upstream, 'Delete file')
-        write(self.tmp, 'delete.patch', git(self.upstream, 'format-patch', '-1', '--stdout', head))
         git(self.target, 'rm', '--cached', '--', PATH)
         git(self.target, 'commit', '-qm', 'Keep file only in worktree')
-        mail = os.path.join(self.tmp, 'delete.patch')
+        self._check_deletion_mismatch(self._deletion_mail(PATH))
+        self.assertEqual(BASE.encode('utf-8'), read(self.target, PATH))
+
+    def _delete_file(self, name):
+        if not os.path.exists(os.path.join(self.upstream, name)):
+            write(self.upstream, name, 'removed\n')
+            git(self.upstream, '--literal-pathspecs', 'add', '-f', '--', name)
+            commit(self.upstream, 'Add data')
+        os.unlink(os.path.join(self.upstream, name))
+        return commit(self.upstream, 'Delete data')
+
+    def _deletion_mail(self, name):
+        head = self._delete_file(name)
+        write(self.tmp, 'delete.patch', git(self.upstream, 'format-patch', '-1', '--stdout', head))
+        return os.path.join(self.tmp, 'delete.patch')
+
+    def _check_deletion_mismatch(self, mail):
+        head = self.target_head()
+        entries = git(self.target, 'ls-files', '-s', '-z')
+        result = local._run_git(self.target, ['am', mail], check=False)
+        self.assertTrue(result.failed)
+        index = read(self.target, '.git/index')
+        try:
+            with replace(fabfile, sudo=self._sudo):
+                for checkout in (suggestions.local_checkout(self.target), fabfile._diagnostic_checkout('erp')):
+                    self.assertTrue(checkout.reverse_check(mail, cached=True))
+                    conflict = suggestions.ConflictSuggestions('gisce', 'erp', 10600)
+                    conflict.capture_am(checkout, result.output)
+                    self.assertTrue(conflict.conflict)
+                    self.assertTrue(any('worktree' in msg for msg in conflict.notices))
+                    self.assertFalse(conflict.snapshots)
+                    self.assertFalse(conflict.observations)
+                    self.assertEqual(index, read(self.target, '.git/index'))
+        finally:
+            git(self.target, 'am', '--abort')
+        self.assertEqual(head, self.target_head())
+        self.assertEqual(entries, git(self.target, 'ls-files', '-s', '-z'))
+        self.assertFalse(os.path.exists(os.path.join(self.target, '.git', 'rebase-apply')))
+
+    def test_am_deletion_of_ignored_file_preserves_error_and_checkout(self):
+        write(self.target, '.gitignore', 'patches/\ndata\n')
+        commit(self.target, 'Ignore data')
+        write(self.target, 'data', 'client data\n')
+        self.assertEqual(b'', git(self.target, 'status', '--porcelain', '-uall'))
+        self.series = [self._delete_file('data')]
+        self.write_patches(os.path.join(self.target, 'patches', '10600'))
+        head = self.target_head()
+        index = git(self.target, 'ls-files', '-s', '-z')
+        calls = []
+        with replace(local, local_checkout=calls.append, ConflictSuggestions=lambda *a: calls.append(a)):
+            self.assertFalse(self._local(auto_exit=True))
+        self.assertFalse(calls)
+        original = self.statuses[-1][1]['description'].strip()
+        self.assertIn('data', original)
+        with replace(suggestions.ConflictSuggestions, report=lambda conflict: self.capture_report(conflict)):
+            for deploy in (self._local, self._remote):
+                self.assertFalse(deploy(auto_exit=True, conflict_suggestion=True))
+                self.assertEqual(original, self.statuses[-1][1]['description'].strip())
+                self.assertTrue(any('worktree' in msg and 'index' in msg for msg in self.notices))
+                self.assertFalse(self.observations)
+                self.assertFalse(self.candidates)
+                self.assertFalse(self.github.calls)
+                self.assertEqual(head, self.target_head())
+                self.assertEqual(index, git(self.target, 'ls-files', '-s', '-z'))
+                self.assertFalse(os.path.exists(os.path.join(self.target, '.git', 'rebase-apply')))
+        self.assertIn('git am --abort', [cmd for cmd, _ in self.remote_commands])
+        self.assertEqual(b'client data\n', read(self.target, 'data'))
+
+    def test_am_deletion_inside_ignored_directory(self):
+        name = 'patches/subdirectory/data'
+        write(self.target, name, 'ignored content\n')
+        self._check_deletion_mismatch(self._deletion_mail(name))
+        self.assertEqual(b'ignored content\n', read(self.target, name))
+
+    def test_am_deletion_replaced_by_directory(self):
+        write(self.target, 'data/nested/file', 'local content\n')
+        self._check_deletion_mismatch(self._deletion_mail('data'))
+        self.assertEqual(b'local content\n', read(self.target, 'data/nested/file'))
+
+    def test_am_deletion_replaced_by_dangling_symlink(self):
+        name = 'patches/link'
+        os.mkdir(os.path.join(self.target, 'patches'))
+        os.symlink('missing', os.path.join(self.target, name))
+        self._check_deletion_mismatch(self._deletion_mail(name))
+        self.assertEqual('missing', os.readlink(os.path.join(self.target, name)))
+
+    def test_am_deletion_below_symlink_does_not_follow_parent(self):
+        os.symlink(self.tmp, os.path.join(self.target, 'linked'))
+        self._check_deletion_mismatch(self._deletion_mail('linked/absent'))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'absent')))
+
+    def test_am_unverifiable_path_is_not_treated_as_absent(self):
+        # Git can store a name longer than a worktree component allows.
+        name = 'x' * (os.pathconf(self.target, str('PC_NAME_MAX')) + 1)
+        blob = git(self.upstream, 'rev-parse', 'HEAD:' + PATH).strip().decode('ascii')
+        git(self.upstream, 'update-index', '--add', '--cacheinfo', '100644', blob, name)
+        git(self.upstream, 'commit', '-qm', 'Long name in index')
+        git(self.upstream, 'update-index', '--force-remove', '--', name)
+        git(self.upstream, 'commit', '-qm', 'Remove long name')
+        write(self.tmp, 'long.patch', git(self.upstream, 'format-patch', '-1', '--stdout'))
+        self._check_deletion_mismatch(os.path.join(self.tmp, 'long.patch'))
+
+    def test_am_deletion_of_absent_file_reverses_cleanly(self):
+        mail = self._deletion_mail('missing/subdir/file')
+        result = local._run_git(self.target, ['am', mail], check=False)
+        self.assertTrue(result.failed)
+        self.addCleanup(git, self.target, 'am', '--abort')
+        with replace(fabfile, sudo=self._sudo):
+            for checkout in (suggestions.local_checkout(self.target), fabfile._diagnostic_checkout('erp')):
+                conflict = suggestions.ConflictSuggestions('gisce', 'erp', 10600)
+                conflict.capture_am(checkout, result.output)
+                self.assertFalse(conflict.notices)
+                self.assertTrue(any('already applied' in msg for msg in conflict.observations))
+        self.assertFalse(os.path.exists(os.path.join(self.target, 'missing')))
+
+    def test_am_cannot_confirm_assume_unchanged_path(self):
+        mail = self._replacement_mail()
+        git(self.target, 'am', mail)
+        git(self.target, 'update-index', '--assume-unchanged', '--', PATH)
+        write(self.target, PATH, 'local change hidden from git diff\n')
         result = local._run_git(self.target, ['am', mail], check=False)
         self.assertTrue(result.failed)
         self.addCleanup(git, self.target, 'am', '--abort')
@@ -880,10 +996,96 @@ class GitFixture(unittest.TestCase):
                 self.assertTrue(checkout.reverse_check(mail, cached=True))
                 conflict = suggestions.ConflictSuggestions('gisce', 'erp', 10600)
                 conflict.capture_am(checkout, result.output)
-                self.assertTrue(any('worktree' in msg and 'index' in msg for msg in conflict.notices))
+                self.assertTrue(any('index' in msg for msg in conflict.notices))
                 self.assertFalse(conflict.observations)
                 self.assertFalse(conflict.snapshots)
-        self.assertEqual(BASE.encode('utf-8'), read(self.target, PATH))
+
+    def test_am_checks_both_rename_paths_as_literal_unique_arguments(self):
+        old = ':(exclude)old [*]?.txt'
+        new = "--new 'file' [ab]*?.txt"
+        data = 'file to rename\n'
+        write(self.upstream, old, data)
+        base = commit(self.upstream, 'Add old path')
+        os.rename(os.path.join(self.upstream, old), os.path.join(self.upstream, new))
+        head = self.finish_patch(BASE)
+        diff = git(self.upstream, 'diff', '-M', base, head)
+        self.assertIn(b'rename from ', diff)
+        write(self.target, new, data)
+        write(self.target, PATH, BASE.replace('return 1', 'return 2'))
+        commit(self.target, 'Applied contents')
+        write(self.target, OTHER, 'Unrelated unstaged change\n')
+        write(self.target, "--new 'file' ax.txt", 'Unrelated glob match\n')
+        with replace(fabfile, sudo=self._sudo):
+            for checkout in (suggestions.local_checkout(self.target), fabfile._diagnostic_checkout('erp')):
+                calls = []
+                execute = checkout.execute
+
+                def record(args, **kwargs):
+                    calls.append(args)
+                    return execute(args, **kwargs)
+
+                checkout.execute = record
+                self.assertEqual(set(), checkout.am_unmerged_paths(diff))
+                index_query, = [args for args in calls if 'ls-files' in args]
+                self.assertIn('--literal-pathspecs', index_query)
+                self.assertEqual(sorted([old, new, PATH]), index_query[index_query.index('--') + 1:])
+                self.assertFalse(any('status' in args for args in calls))
+                write(self.target, old, 'Still here\n')
+                with self.assertRaises(suggestions.UnreliableAnalysis):
+                    checkout.am_unmerged_paths(diff)
+                os.unlink(os.path.join(self.target, old))
+                write(self.target, new, 'Changed locally\n')
+                with self.assertRaises(suggestions.UnreliableAnalysis):
+                    checkout.am_unmerged_paths(diff)
+                write(self.target, new, data)
+
+    def _check_am_path_limit(self, count, width):
+        for i in range(count):
+            write(self.upstream, 'new-{:03d}-'.format(i) + 'x' * width, 'data\n')
+        head = commit(self.upstream, 'Many new paths')
+        write(self.tmp, 'many.patch', git(self.upstream, 'format-patch', '-1', '--stdout', head))
+        mail = os.path.join(self.tmp, 'many.patch')
+        git(self.target, 'am', mail)
+        result = local._run_git(self.target, ['am', mail], check=False)
+        self.assertTrue(result.failed)
+        self.addCleanup(git, self.target, 'am', '--abort')
+        with replace(fabfile, sudo=self._sudo):
+            for checkout in (suggestions.local_checkout(self.target), fabfile._diagnostic_checkout('erp')):
+                conflict = suggestions.ConflictSuggestions('gisce', 'erp', 10600)
+                conflict.capture_am(checkout, result.output)
+                self.assertIn('patch path limit reached', conflict.notices)
+                self.assertFalse(conflict.observations)
+                self.assertFalse(conflict.snapshots)
+        self.assertFalse(any('new-000-' in cmd or '--check' in cmd for cmd, _ in self.remote_commands))
+
+    def test_am_skips_all_checks_if_there_are_too_many_paths(self):
+        self._check_am_path_limit(suggestions.MAX_AM_PATHS + 1, 1)
+
+    def test_am_bounds_total_path_bytes_before_sending_commands(self):
+        self._check_am_path_limit(80, 215)
+
+    def test_am_conflict_ignores_more_than_64_kib_of_unrelated_status(self):
+        self.stack()
+        head = self.finish_patch()
+        write(self.tmp, 'change.patch', git(self.upstream, 'format-patch', '-1', '--stdout', head))
+        for i in range(310):
+            name = 'unrelated-{:03d}-'.format(i) + 'x' * 215
+            write(self.target, name, 'noise\n')
+        status = git(self.target, 'status', '--porcelain=v1', '-z', '--untracked-files=all')
+        self.assertGreater(len(status), suggestions.MAX_DIAGNOSTIC_BYTES)
+        mail = os.path.join(self.tmp, 'change.patch')
+        result = local._run_git(self.target, ['am', mail], check=False)
+        self.assertTrue(result.failed)
+        self.addCleanup(git, self.target, 'am', '--abort')
+        index = read(self.target, '.git/index')
+        with replace(fabfile, sudo=self._sudo):
+            for checkout in (suggestions.local_checkout(self.target), fabfile._diagnostic_checkout('erp')):
+                conflict = suggestions.ConflictSuggestions('gisce', 'erp', 10600)
+                conflict.capture_am(checkout, result.output)
+                self.assertEqual([10500], [pr.number for pr in self.analyze(conflict)], conflict.notices)
+                self.assertEqual(index, read(self.target, '.git/index'))
+        self.assertLess(sum(size for _, size in self.remote_commands), 8192)
+        self.assertEqual(b'noise\n', read(self.target, name))
 
     def test_three_way_am_uses_unmerged_paths_and_head_without_apply_checks(self):
         mail = self._replacement_mail()

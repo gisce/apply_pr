@@ -174,6 +174,10 @@ Each captured conflict is limited to five files and 15 hunks. The analysis
 captures up to three conflicts, examines at most six history entries per path
 and revision, and displays up to eight suggestions. The checkout checks the
 2 MiB patch limit before reading or transferring the patch for analysis.
+For `git am`, Sastre checks the old and new paths against the index and
+worktree, including ignored files. If it cannot verify every path, or if
+the patch exceeds 128 distinct paths or 16 KiB of path arguments, it reports
+an incomplete diagnosis and skips the reverse check.
 Git check output is limited to 64 KiB per diagnostic command, including over
 SSH. Target files are limited to 256 KiB and 4,000 lines. A deployment has a
 diagnostic budget of 36 HTTP requests and 35 seconds after capture. An

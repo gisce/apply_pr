@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 MAX_PATCH_BYTES = 2 * 1024 * 1024
 MAX_DIAGNOSTIC_BYTES = 64 * 1024
+MAX_AM_PATHS = 128
+MAX_AM_PATH_BYTES = 16 * 1024
 MAX_FILE_BYTES = 256 * 1024
 MAX_FILE_LINES = 4000
 MAX_FILES = 5
@@ -115,6 +117,27 @@ def _occurrences(haystack, needle):
 def _safe_components(path):
     return (path and not path.startswith('/') and '\0' not in path and
             all(part.lower() not in ('', '.', '..', '.git') for part in path.split('/')))
+
+
+def _am_paths(data):
+    """Bound the entire argument list before checking any path over SSH."""
+    paths = set()
+    size = 0
+    for patch in parse_file_patches(data):
+        if patch.old_path is None and patch.new_path is None:
+            raise UnreliableAnalysis('could not identify all patch paths')
+        for path in (patch.old_path, patch.new_path):
+            if path is None or path in paths:
+                continue
+            if not _safe_components(path):
+                raise UnreliableAnalysis('unsafe checkout path')
+            paths.add(path)
+            size += len(path.encode('utf-8')) + 1
+            if len(paths) > MAX_AM_PATHS or size > MAX_AM_PATH_BYTES:
+                raise UnreliableAnalysis('patch path limit reached')
+    if not paths:
+        raise UnreliableAnalysis('could not identify the patch paths')
+    return sorted(paths)
 
 
 class Checkout(object):
@@ -208,33 +231,61 @@ class Checkout(object):
             raise UnreliableAnalysis('could not read the target blob')
         return data
 
+    def _worktree_files(self, paths):
+        """Check exact names, including ignored files, without listing directories."""
+        # Walk from the root so even a symlink in a parent is never followed.
+        # Return one byte per path and reject anything other than a regular
+        # file or a missing entry before passing pathspecs to Git.
+        code, flags = self.execute([
+            'sh', '-c',
+            'for path do '
+            'parent=.; rest=$path; '
+            'while [ "$rest" != "${rest#*/}" ]; do '
+            'parent=$parent/${rest%%/*}; rest=${rest#*/}; '
+            '[ ! -L "$parent" ] || exit 4; '
+            '[ -e "$parent" ] || break; '
+            '[ -d "$parent" ] && [ -x "$parent" ] || exit 4; done; '
+            '[ ! -L "$path" ] || exit 4; '
+            'if [ -f "$path" ]; then printf 1; '
+            'elif [ -e "$path" ]; then exit 4; '
+            # A failed -e test can also mean EACCES, ENAMETOOLONG, etc.
+            # Only accept a confirmed missing entry. -d never lists children.
+            'else error=$(LC_ALL=C ls -d -- "$path" 2>&1) && exit 4; '
+            'case "$error" in *": No such file or directory") printf 0;; '
+            '*) exit 4;; esac; fi; done',
+            'sastre-paths',
+        ] + paths, limit=len(paths))
+        if code or len(flags) != len(paths) or flags.strip(b'01'):
+            raise UnreliableAnalysis('could not verify all patch paths in the worktree')
+        return {path for path, flag in zip(paths, flags.decode('ascii')) if flag == '1'}
+
     def am_unmerged_paths(self, data):
-        """Find unmerged paths and distinguish them from unstaged edits."""
-        # Check for divergence separately. Even with --check, git apply
-        # --index can restore a missing worktree file. --cached leaves it alone.
-        # A deletion can reverse cleanly in the index while the file remains
-        # untracked on disk. Include individual paths even in new directories.
-        code, status = self.git('status', '--porcelain=v1', '-z', '--no-renames',
-                                '--untracked-files=all')
-        if code:
+        """Check only the patch paths, leaving unmerged entries for HEAD analysis."""
+        paths = _am_paths(data)
+        present = self._worktree_files(paths)
+        code, entries = self.git('--literal-pathspecs', 'ls-files', '-v', '-z', '--', *paths)
+        if code or (entries and not entries.endswith(b'\0')):
             raise UnreliableAnalysis('could not check the git am index')
-        unmerged, modified = set(), set()
-        for entry in status.split(b'\0'):
-            if not entry:
-                continue
-            # Porcelain v1 uses XY followed by a space and the raw path.
-            flags, path = entry[:2], entry[3:]
-            if b'U' in flags or flags in (b'AA', b'DD'):
-                unmerged.add(path.decode('utf-8'))
-            elif flags[1:] != b' ':
-                modified.add(path)
-        if modified:
-            for patch in parse_file_patches(data):
-                for path in (patch.old_path, patch.new_path):
-                    if path and path.encode('utf-8') in modified:
-                        raise UnreliableAnalysis(
-                            'the worktree does not match the index for a patched path'
-                        )
+        tracked, unmerged = set(), set()
+        for entry in entries.split(b'\0')[:-1]:
+            # -v marks unmerged stages M, normal entries H, skip-worktree S
+            # and assume-unchanged entries with lower-case letters.
+            tag, _, raw = entry.partition(b' ')
+            path = raw.decode('utf-8')
+            if path not in paths or tag not in (b'H', b'M'):
+                raise UnreliableAnalysis('could not verify all patch paths in the index')
+            (tracked if tag == b'H' else unmerged).add(path)
+        mismatch = 'the worktree does not match the index for a patched path'
+        if present - unmerged != tracked:
+            raise UnreliableAnalysis(mismatch)
+        if tracked:
+            # Unlike apply --index --check, this cannot restore missing files.
+            code, output = self.git('--literal-pathspecs', 'diff', '--quiet', '--no-ext-diff',
+                                    '--', *sorted(tracked))
+            if code == 1:
+                raise UnreliableAnalysis(mismatch)
+            if code or output:
+                raise UnreliableAnalysis('could not compare the worktree with the index')
         return unmerged
 
     def check(self, path, cached=False):
