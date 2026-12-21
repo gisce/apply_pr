@@ -201,6 +201,11 @@ blob IDs to corroborate the analyzed file. A changed PR or GitHub limitation can
 prevent that check or prevent attribution, including unavailable blame and
 truncated pull request commit histories.
 
+**SSH diagnostic timeout limitation**
+
+The 10-second capture deadline limits how long the client waits for diagnostic commands. It does not guarantee when a remote command starts. Delays in SSH command execution or sudo may cause a diagnostic command to start after the client deadline, potentially overlapping with `git am --abort`, stash restoration, or manual conflict resolution.
+
+This is an accepted limitation of the optional diagnostic feature. To avoid this risk, leave `--conflict-suggestion` disabled, which is the default.
 ### Relevant deploy options
 
 Run `sastre deploy --help` for the authoritative full option list. Common
