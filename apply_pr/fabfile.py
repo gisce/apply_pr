@@ -36,7 +36,9 @@ else:
 from collections import OrderedDict
 
 from apply_pr.patch_utils import append_pr_url, filter_patch_paths
-from apply_pr.conflict_suggestion import Checkout, ConflictSuggestions, DiffRefs
+from apply_pr.conflict_suggestion import (
+    MAX_DIAGNOSTIC_BYTES, Checkout, ConflictSuggestions, DiffRefs, UnreliableAnalysis,
+)
 from apply_pr.exceptions import ApplyError
 from apply_pr.console import (
     as_text, console_message, log_error, print_message as _print_message,
@@ -99,19 +101,23 @@ def _sudo_checked(command, sudo_user='erp', action='Remote command'):
 
 
 def _diagnostic_checkout(sudo_user):
-    def execute(args):
+    def execute(args, limit=MAX_DIAGNOSTIC_BYTES):
         command = ' '.join(shlex_quote(arg) for arg in args)
-        # Fabric captures text. Encode stdout (including patch/file bytes) on
-        # the remote host, with an explicit exit status inside the envelope.
+        # Bound both streams before base64 and Fabric. Reserve five bytes for
+        # the status trailer and one extra byte to detect truncation.
         with settings(warn_only=True), hide('output', 'warnings', 'running'):
             result = sudo(
                 "printf '\\nSASTRE-READ\\n'; "
-                "{{ {} 2>&1; printf '\\n%d\\n' \"$?\"; }} | base64".format(command),
+                "{{ {} 2>&1; printf '\\n%03d\\n' \"$?\"; }} | head -c {} | base64".format(
+                    command, limit + 6,
+                ),
                 user=sudo_user, pty=False, combine_stderr=False,
             )
         if result.failed:
             return result.return_code, b''
         data = b64decode(as_text(result).rsplit('SASTRE-READ\n', 1)[1].encode('ascii'))
+        if len(data) > limit + 5:
+            raise UnreliableAnalysis('diagnostic output limit reached')
         output, status = data[:-1].rsplit(b'\n', 1)
         return int(status), output
 
@@ -187,7 +193,6 @@ def upload_patches(
 def apply_remote_diff(pr_number, src='/home/erp/src', repository='erp',
                       sudo_user='erp', reject=False, owner='gisce',
                       from_commit=None, to_commit=None, suggestions=None,
-                      github_repository=None,
 ):
     with settings(sudo_user=sudo_user):
         with cd("{}/{}".format(src, repository)):
@@ -207,7 +212,7 @@ def apply_remote_diff(pr_number, src='/home/erp/src', repository='erp',
             message = github_diff_url(
                 pr_number,
                 owner=owner,
-                repository=github_repository or repository,
+                repository=repository,
                 from_commit=from_commit,
                 to_commit=to_commit,
             )
@@ -616,10 +621,10 @@ def export_diff_from_github(
         from_commit = normalize_github_commit(
             from_commit, owner=owner, repository=repository
         )
-        pull_response = requests.get(url, headers={
-            'Authorization': headers['Authorization'],
-            'Accept': 'application/vnd.github+json',
-        })
+        pull_headers = headers.copy()
+        if suggestions:
+            pull_headers['Accept'] = 'application/vnd.github+json'
+        pull_response = requests.get(url, headers=pull_headers)
         if pull_response.status_code != 200:
             abort('Unable to get info from the pull request')
         to_commit = pull_response.json()['head']['sha']
@@ -971,7 +976,7 @@ def apply_pr(
                     **tracking
                 )
                 upload_diff(
-                    pr_number, src=src, repository=repository_name,
+                    pr_number, src=src, repository=repository,
                     sudo_user=sudo_user
                 )
             else:
@@ -994,9 +999,9 @@ def apply_pr(
             _tqdm_write(colors.yellow("Applying diff \U0001F648"))
             check_am_session(src=src, repository=repository_name)
             result = apply_remote_diff(
-                pr_number, src=src, repository=repository_name, sudo_user=sudo_user,
+                pr_number, src=src, repository=repository, sudo_user=sudo_user,
                 reject=reject, owner=owner, from_commit=diff_from_commit,
-                to_commit=diff_to_commit, github_repository=repository,
+                to_commit=diff_to_commit,
                 **tracking
             )
         else:

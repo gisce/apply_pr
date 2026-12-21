@@ -131,16 +131,21 @@ sastre deploy --pr 10600 --host deploy@example.net --src /srv/src --environ pre 
 
 Sastre captures the failing hunks and the target contents before aborting
 `git am` or restoring a remote stash. With `--reject`, a read-only check
-captures the affected contents before Git can apply part of the diff. The
-GitHub analysis runs from the Sastre machine after the usual failure handling,
-using the existing authentication.
+captures the affected contents before Git can apply part of the diff. These
+checks run with `LC_ALL=C` so conflict detection works in any locale. The
+deployment keeps Git's original error message. The GitHub analysis runs from
+the Sastre machine after the usual failure handling, using the existing
+authentication.
 
 The analysis validates the patch's expected file contents against pinned
 revisions. It aligns the expected lines with the target and looks up the
-commits responsible for missing lines using GitHub blame. For missing paths and
-obsolete or incompatible blocks, it checks a bounded file history for commits
-that explain the difference. Content comparisons also work when Sastre applied
-an earlier PR under different commit SHAs.
+commits responsible for missing or replaced lines using GitHub blame. For a
+replacement, Sastre checks that the target block matches a parent of the
+identified commit and that the commit produced the expected block. This can
+identify older dependencies even after many unrelated edits to the same file.
+For missing paths and unexplained edits, Sastre checks a bounded file history.
+Content comparisons also work when Sastre applied an earlier PR under
+different commit SHAs.
 
 | Confidence | Evidence |
 | --- | --- |
@@ -167,10 +172,12 @@ suggestions already found. A completed search with insufficient evidence reports
 
 Each captured conflict is limited to five files and 15 hunks. The analysis
 captures up to three conflicts, examines at most six history entries per path
-and revision, and displays up to eight suggestions. It accepts patches up to
-2 MiB and files up to 256 KiB and 4,000 lines. A deployment has a diagnostic
-budget of 36 HTTP requests and 35 seconds after capture. An in-flight GitHub
-request can continue until the client's 30-second timeout.
+and revision, and displays up to eight suggestions. The checkout checks the
+2 MiB patch limit before reading or transferring the patch for analysis.
+Git check output is limited to 64 KiB per diagnostic command, including over
+SSH. Target files are limited to 256 KiB and 4,000 lines. A deployment has a
+diagnostic budget of 36 HTTP requests and 35 seconds after capture. An
+in-flight GitHub request can continue until the client's 30-second timeout.
 
 Blame tracks the surviving lines of a file. Deleted code, ambiguous repeated
 blocks, divergent client changes, and renames without matching content may

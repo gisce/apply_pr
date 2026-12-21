@@ -2,6 +2,7 @@
 from __future__ import unicode_literals
 
 import re
+import shlex
 from collections import namedtuple
 
 import six
@@ -12,7 +13,6 @@ _GIT_ESCAPES = dict(zip(
     (b'\a', b'\b', b'\t', b'\n', b'\v', b'\f', b'\r', b'\\', b'"'),
 ))
 _QUOTED_PATH = br'"(?:[^"\\]|\\.)*"'
-_SECTION = re.compile(br'^diff --git ', re.MULTILINE)
 _HUNK = re.compile(br'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
 _INDEX = re.compile(br'^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: (\d+))?$')
 _MAIL_SHA = re.compile(br'\AFrom ([a-f0-9]{40}) ')
@@ -74,7 +74,8 @@ def _section_headers(section):
 
 
 def _sections(content):
-    starts = [match.start() for match in _SECTION.finditer(content)]
+    marker = br'^diff --git ' if isinstance(content, bytes) else r'^diff --git '
+    starts = [match.start() for match in re.finditer(marker, content, re.MULTILINE)]
     return starts, zip(starts, starts[1:] + [len(content)])
 
 
@@ -122,23 +123,48 @@ def mail_patch_sha(content):
     return match.group(1).decode('ascii') if match else None
 
 
+def _diff_paths(header):
+    """Keep deployment filtering confined to the original diff --git header."""
+    quoted = re.findall(_QUOTED_PATH, header) if isinstance(header, bytes) else []
+    if six.PY2 and isinstance(header, six.text_type):
+        header = header.encode('utf-8')
+    elif not six.PY2 and isinstance(header, bytes):
+        header = header.decode('utf-8', 'replace')
+    try:
+        parts = shlex.split(header.strip())
+    except ValueError:
+        return
+    if len(parts) != 4 or parts[:2] != ['diff', '--git']:
+        return
+    for path in parts[2:]:
+        if six.PY2:
+            path = path.decode('utf-8', 'replace')
+        yield path[2:] if path.startswith(('a/', 'b/')) else path
+    # Byte diffs can also match UTF-8 names quoted by Git. Keep the literal
+    # spelling above when the quoted bytes are not a Unicode filename.
+    for raw in quoted:
+        try:
+            yield git_path(raw, prefixed=True)
+        except (KeyError, ValueError):
+            continue
+
+
 def filter_patch_paths(content, skip_directory_pattern=None):
     """Remove diff sections whose old or new path matches a regex pattern."""
     if not skip_directory_pattern:
         return content
     pattern = re.compile(skip_directory_pattern)
-    data = content.encode('utf-8') if isinstance(content, six.text_type) else content
-    starts, sections = _sections(data)
+    starts, sections = _sections(content)
     if not starts:
         return content
-    kept = [data[:starts[0]]]
+    newline = b'\n' if isinstance(content, bytes) else '\n'
+    kept = [content[:starts[0]]]
     for start, end in sections:
-        section = data[start:end]
-        paths, _, _, _ = _section_headers(section)
-        if not any(pattern.search(path) for path in paths if path is not None):
-            kept.append(section)
-    filtered = b''.join(kept)
-    return filtered.decode('utf-8') if isinstance(content, six.text_type) else filtered
+        header_end = content.find(newline, start, end)
+        header = content[start:header_end if header_end >= 0 else end]
+        if not any(pattern.search(path) for path in _diff_paths(header)):
+            kept.append(content[start:end])
+    return content[:0].join(kept)
 
 
 def append_pr_url(content, pr_url):

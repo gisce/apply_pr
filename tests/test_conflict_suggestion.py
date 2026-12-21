@@ -150,6 +150,7 @@ class GitFixture(unittest.TestCase):
         self.notices = set()
         self.snapshots = []
         self.statuses = []
+        self.remote_commands = []
 
     def changes(self, version, name, path=PATH):
         write(self.upstream, path, version)
@@ -286,6 +287,32 @@ class GitFixture(unittest.TestCase):
         self.assertIn(('pulls', dep), self.github.calls)
         self.assertEqual(set(), self.notices)
 
+    def test_blame_verifies_replacement_older_than_recent_file_history(self):
+        expected = BASE.replace('return 1', 'return 10')
+        dependency = self.changes(expected, 'Update return value')
+        self.github.associations[dependency] = [pull(10500)]
+        for number in range(suggestions.MAX_HISTORY + 2):
+            version = expected + 'comment {}\n'.format(number)
+            ref = self.changes(version, 'Unrelated edit')
+        head = self.changes(version.replace('return 10', 'return 20'), 'Original PR')
+
+        candidate, = self.analyze_diff(ref, head, self.diff(ref, head, context=1))
+        self.assertEqual(10500, candidate.number)
+        self.assertEqual((dependency,), candidate.shas)
+        self.assertEqual('replace', candidate.evidence[0].kind)
+        self.assertEqual('MEDIUM', candidate.confidence)
+        self.assertEqual(1, self.github.calls[('blame', ref, PATH)])
+        self.assertEqual(1, self.github.calls[('commit', dependency)])
+        self.assertEqual(1, self.github.calls[('file', self.root, PATH)])
+        self.assertEqual(1, self.github.calls[('file', dependency, PATH)])
+        self.assertEqual(0, self.github.history_consumed)
+        self.assertTrue(all(count == 1 for count in self.github.calls.values()))
+
+        write(self.target, PATH, BASE.replace('return 1', 'custom return'))
+        self.github.calls.clear()
+        self.assertEqual([], self.analyze_diff(ref, head, self.diff(ref, head, context=1)))
+        self.assertNotIn(('pulls', dependency), self.github.calls)
+
     def test_excludes_original_commit_and_closed_pull_and_marks_open(self):
         dep1, dep2 = self.stack()
         head = self.finish_patch()
@@ -398,6 +425,29 @@ class GitFixture(unittest.TestCase):
         self.assertEqual([b'start\n', b'\xff\v\r\n', b'finish'], patch.hunks[0].old)
         self.assertEqual((3,), patch.hunks[0].removed)
         self.assertEqual(b'', filter_patch_paths(self.diff(ref, head), "d'été"))
+
+    def test_path_filter_preserves_non_utf8_git_paths_without_diagnostics(self):
+        name = b'invalid-\377.txt'
+        write(self.upstream.encode('utf-8'), name, b'keep\n')
+        self.addCleanup(os.unlink, os.path.join(self.upstream.encode('utf-8'), name))
+        write(self.upstream, 'ignored.txt', 'ignore\n')
+        head = commit(self.upstream, 'Mixed filenames')
+        args = ('-c', 'core.quotePath=true', 'diff', self.root, head)
+        diff = git(self.upstream, *args)
+        expected = git(self.upstream, *(args + ('--', name)))
+        self.assertIn(b'invalid-\\377.txt', expected)
+        self.assertIn(b'ignored.txt', diff)
+        for data in (diff, diff.decode('ascii')):
+            result = filter_patch_paths(data, r'^ignored[.]txt$')
+            self.assertIsInstance(result, type(data))
+            self.assertEqual(expected, result if isinstance(result, bytes) else result.encode('ascii'))
+        self.series = [head]
+        self.assertTrue(self._local(auto_exit=True, skip_directory_pattern=r'^ignored[.]txt$'))
+        target = self.target.encode('utf-8')
+        self.addCleanup(os.unlink, os.path.join(target, name))
+        self.assertEqual(b'keep\n', read(target, name))
+        self.assertFalse(os.path.exists(os.path.join(self.target, 'ignored.txt')))
+        self.assertFalse(self.github.calls)
 
     def mark_to_deploy(self, number, suggestions=None, **kwargs):
         if suggestions:
@@ -568,17 +618,145 @@ class GitFixture(unittest.TestCase):
         self.assertIn('patch failed', self.statuses[-1][1]['description'])
         self.assertEqual(self.root, self.target_head())
 
+    def _sudo(self, command, **options):
+        result = subprocess.Popen(['/bin/sh', '-c', command], cwd=self.target,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        output = result.communicate()[0]
+        self.remote_commands.append((command, len(output)))
+        return RemoteResult(output.decode('utf-8'), result.returncode)
+
     def _remote(self, **kwargs):
         kwargs.setdefault('skip_upload', True)
-        def sudo(command, **options):
-            result = subprocess.Popen(['/bin/sh', '-c', command], cwd=self.target,
-                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            output = result.communicate()[0].decode('utf-8')
-            return RemoteResult(output, result.returncode)
-
-        with replace(fabfile, sudo=sudo, mark_to_deploy=self.mark_to_deploy,
+        with replace(fabfile, sudo=self._sudo, mark_to_deploy=self.mark_to_deploy,
                      mark_deploy_status=self.mark_deploy_status):
             return fabfile.apply_pr('10600', src=self.tmp, **kwargs)
+
+    def _oversized_am(self, remote, old_git=False):
+        self.stack()
+        write(self.upstream, 'large.txt', b'x' * (suggestions.MAX_PATCH_BYTES + 1) + b'\n')
+        self.series = [self.finish_patch()]
+        if remote:
+            self.write_patches(os.path.join(self.target, 'patches', '10600'))
+        commands = []
+        original_errors = []
+        capture = suggestions.ConflictSuggestions.capture_am
+
+        def capture_am(conflict, checkout, output):
+            original_errors.append(output.strip())
+            execute = checkout.execute
+
+            def record(args, **kwargs):
+                if old_git and '--show-current-patch=raw' in args:
+                    return 129, b'unknown option'
+                if old_git and any(arg.endswith('/rebase-apply/0001') for arg in args):
+                    # Exercise the decoded state patch limit independently of
+                    # the numbered mail, even when Git cannot show the raw mail.
+                    return 3, b''
+                code, data = execute(args, **kwargs)
+                commands.append((args, len(data)))
+                return code, data
+
+            checkout.execute = record
+            capture(conflict, checkout, output)
+
+        with replace(suggestions.ConflictSuggestions, capture_am=capture_am,
+                     report=lambda conflict: self.capture_report(conflict)):
+            deploy = self._remote if remote else self._local
+            self.assertFalse(deploy(auto_exit=True, conflict_suggestion=True))
+        self.assertIn('file size limit reached', self.notices)
+        self.assertFalse(self.snapshots)
+        self.assertFalse(self.github.calls)
+        self.assertEqual(self.root, self.target_head())
+        self.assertFalse(os.path.exists(os.path.join(self.target, '.git', 'rebase-apply')))
+        self.assertEqual(['pending', 'error'], [state for state, _ in self.statuses])
+        self.assertIn(PATH, original_errors[0])
+        self.assertEqual(original_errors[0], self.statuses[-1][1]['description'].strip())
+        self.assertTrue(commands)
+        self.assertFalse(any('--check' in args or '--show-current-patch=raw' in args
+                             for args, _ in commands))
+        self.assertLess(sum(size for _, size in commands), 4096)
+        if remote:
+            self.assertIn('git am --abort', [command for command, _ in self.remote_commands])
+            self.assertLess(sum(size for _, size in self.remote_commands), 8192)
+
+    def test_oversized_am_local_preserves_error_and_abort(self):
+        self._oversized_am(remote=False)
+
+    def test_oversized_am_remote_does_not_transfer_patch(self):
+        self._oversized_am(remote=True)
+
+    def test_oversized_am_on_git_without_show_current_patch(self):
+        self._oversized_am(remote=False, old_git=True)
+
+    def test_oversized_diff_skips_checks_including_before_reject(self):
+        path = os.path.join(self.tmp, 'large.diff')
+        write(self.tmp, 'large.diff', b'x' * (suggestions.MAX_PATCH_BYTES + 1))
+        with replace(fabfile, sudo=self._sudo):
+            for checkout in (suggestions.local_checkout(self.target), fabfile._diagnostic_checkout('erp')):
+                conflict = suggestions.ConflictSuggestions('gisce', 'erp', 10600)
+                message = 'error: patch failed: f:1'
+                snapshot, notices = conflict.before_reject(checkout, path)
+                self.assertIsNone(snapshot)
+                self.assertIn('file size limit reached', notices)
+                conflict.capture_diff(checkout, message, path)
+                self.assertIn('file size limit reached', conflict.notices)
+                self.assertFalse(conflict.snapshots)
+        self.assertFalse(any('--check' in command for command, _ in self.remote_commands))
+        self.assertLess(sum(size for _, size in self.remote_commands), 1024)
+
+    def test_verbose_check_output_is_bounded_before_transport(self):
+        # Git truncates individual errors, but prints one per rejected hunk.
+        lines = ['row {}\n'.format(number) for number in range(600)]
+        lines[1::4] = ['x' * 900 + '\n'] * 150
+        base = self.changes(''.join(lines), 'Many long lines')
+        lines[1::4] = ['changed\n'] * 150
+        head = self.changes(''.join(lines), 'Original PR')
+        write(self.tmp, 'verbose.diff', self.diff(base, head, context=1))
+        path = os.path.join(self.tmp, 'verbose.diff')
+        with replace(fabfile, sudo=self._sudo):
+            for checkout in (suggestions.local_checkout(self.target), fabfile._diagnostic_checkout('erp')):
+                conflict = suggestions.ConflictSuggestions('gisce', 'erp', 10600)
+                snapshot, notices = conflict.before_reject(checkout, path)
+                self.assertIsNone(snapshot)
+                self.assertIn('diagnostic output limit reached', notices)
+                self.assertFalse(checkout.reverse_check(path))
+        for command, size in self.remote_commands:
+            # Include the base64 and status envelope in the wire size.
+            self.assertLess(size, suggestions.MAX_DIAGNOSTIC_BYTES * 1.5)
+            if '--reverse' in command:
+                self.assertLess(size, 128)
+        self.assertEqual(b'', git(self.target, 'status', '--porcelain'))
+
+    def test_localized_failures_use_the_same_probe_locally_and_over_ssh(self):
+        _, base = self.stack()
+        head = self.finish_patch()
+        write(self.tmp, 'fail.diff', self.diff(base, head))
+        write(self.tmp, 'fail.patch', git(self.upstream, 'format-patch', '-1', '--stdout', head))
+        path = os.path.join(self.tmp, 'fail.diff')
+        result = local._run_git(self.target, ['am', os.path.join(self.tmp, 'fail.patch')], check=False)
+        self.assertTrue(result.failed)
+        self.addCleanup(git, self.target, 'am', '--abort')
+        # Exercise the actual Git probes even on CI hosts without translations.
+        messages = ('error: el pedaç ha fallat: {}:2',
+                    'error: el parche falló: {}:2',
+                    'error: patch failed: {}:2')
+        with replace(fabfile, sudo=self._sudo):
+            for checkout in (suggestions.local_checkout(self.target), fabfile._diagnostic_checkout('erp')):
+                for message in messages:
+                    conflict = suggestions.ConflictSuggestions('gisce', 'erp', 10600)
+                    output = message.format(PATH)
+                    conflict.capture_am(checkout, output)
+                    conflict.capture_diff(checkout, output, path)
+                    before = conflict.before_reject(checkout, path)
+                    conflict.capture_diff(checkout, output, path, before)
+                    self.assertTrue(conflict.conflict)
+                    self.assertEqual(3, len(conflict.snapshots), conflict.notices)
+                    self.assertEqual(head, conflict.snapshots[0].sha)
+                    for snapshot in conflict.snapshots:
+                        item, = snapshot.files
+                        self.assertEqual(PATH, item.patch.old_path)
+                        self.assertEqual([2], [hunk.start for hunk in item.hunks])
+                        self.assertEqual(BASE.encode('utf-8'), item.target)
 
     def test_remote_git_am_captures_before_abort(self):
         _, dep = self.stack()
@@ -591,6 +769,22 @@ class GitFixture(unittest.TestCase):
         self.assertEqual(self.root, self.target_head())
         self.assertEqual([10500], [candidate.number for candidate in self.candidates])
         self.assertIn('patch failed', self.statuses[-1][1]['description'])
+
+    def test_remote_flag_disabled_skips_diagnostics_for_both_deployment_modes(self):
+        _, self.base = self.stack()
+        self.head = self.finish_patch()
+        self.series = [self.head]
+        self.write_patches(os.path.join(self.target, 'patches', '10600'))
+        write(self.target, 'patches/10600/10600.diff', self.diff(self.base, self.head))
+        self.assertFalse(self._remote(auto_exit=True))
+        self.assertFalse(self._remote(as_diff=True))
+        commands = [command for command, _ in self.remote_commands]
+        self.assertIn('git am --abort', commands)
+        self.assertIn('git apply patches/10600/10600.diff', commands)
+        self.assertFalse(any('SASTRE-READ' in command or 'LC_ALL=' in command
+                             for command in commands))
+        self.assertEqual(self.root, self.target_head())
+        self.assertFalse(self.github.calls)
 
     def test_remote_as_diff_captures_stashed_checkout_and_queries_after_stash_pop(self):
         _, self.base = self.stack()

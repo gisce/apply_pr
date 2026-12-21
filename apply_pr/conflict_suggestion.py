@@ -24,6 +24,7 @@ from apply_pr.patch_utils import git_path, mail_patch_sha, parse_file_patches
 logger = logging.getLogger(__name__)
 
 MAX_PATCH_BYTES = 2 * 1024 * 1024
+MAX_DIAGNOSTIC_BYTES = 64 * 1024
 MAX_FILE_BYTES = 256 * 1024
 MAX_FILE_LINES = 4000
 MAX_FILES = 5
@@ -119,12 +120,13 @@ def _safe_components(path):
 class Checkout(object):
     """Read-only Git and file operations using a local or SSH command runner."""
 
+    _git = ['env', 'LC_ALL=C', 'GIT_OPTIONAL_LOCKS=0', 'GIT_NO_LAZY_FETCH=1', 'git']
+
     def __init__(self, execute):
         self.execute = execute
 
     def git(self, *args):
-        return self.execute(['env', 'LC_ALL=C', 'GIT_OPTIONAL_LOCKS=0',
-                             'GIT_NO_LAZY_FETCH=1', 'git'] + list(args))
+        return self.execute(self._git + list(args))
 
     def head(self):
         code, output = self.git('rev-parse', '--verify', 'HEAD')
@@ -133,17 +135,15 @@ class Checkout(object):
             raise UnreliableAnalysis('could not capture the target HEAD')
         return value
 
-    def am_path(self, name):
-        code, path = self.git('rev-parse', '--git-path', 'rebase-apply/' + name)
-        return path.rstrip(b'\n').decode('utf-8') if not code else None
-
-    def read(self, path, limit, worktree=False):
+    def read(self, path, limit, worktree=False, prefix=None):
+        """Check size on the host, optionally returning only the first bytes."""
         if not path:
             return None
         if worktree and not _safe_components(path):
             raise UnreliableAnalysis('unsafe checkout path')
         # Check parents as well as the file, so a symlink cannot take a
         # diagnostic read outside the checkout.
+        count = limit + 1 if prefix is None else min(prefix, limit)
         code, data = self.execute([
             'sh', '-c',
             'p=$1; if [ "$3" = worktree ]; then '
@@ -151,16 +151,43 @@ class Checkout(object):
             '[ ! -L "$p" ] || exit 4; p=${p%/*}; done; fi; '
             '[ ! -L "$1" ] || exit 4; '
             'if [ ! -f "$1" ]; then [ ! -e "$1" ] && exit 3; exit 4; fi; '
-            'head -c "$2" -- "$1"',
-            'sastre-read', path, str(limit + 1), 'worktree' if worktree else '',
-        ])
+            # Reject oversized files on the checkout. Keep head as a second
+            # bound in case a file grows between the size check and the read.
+            'size=$(wc -c < "$1") || exit 4; [ "$size" -le "$2" ] || exit 5; '
+            'head -c "$4" -- "$1"',
+            'sastre-read', path, str(limit), 'worktree' if worktree else '', str(count),
+        ], limit=count)
         if code == 3:
             return None
+        if code == 5 or len(data) > limit:
+            raise UnreliableAnalysis('file size limit reached')
         if code:
             raise UnreliableAnalysis('could not read a regular target file')
-        if len(data) > limit:
-            raise UnreliableAnalysis('file size limit reached')
         return data
+
+    def am_patch(self):
+        """Read the current mail header and the actual mailinfo-decoded diff."""
+        code, directory = self.git('rev-parse', '--git-path', 'rebase-apply')
+        if code:
+            raise UnreliableAnalysis('the git am state is unavailable')
+        directory = directory.rstrip(b'\n').decode('utf-8')
+        number = self.read(os.path.join(directory, 'next'), 32)
+        sha = None
+        mail_path = None
+        if number:
+            mail_path = os.path.join(directory, '{:04d}'.format(int(number)))
+            # Only "From <40-hex SHA> " is needed from the numbered mail.
+            header = self.read(mail_path, MAX_PATCH_BYTES, prefix=46)
+            sha = mail_patch_sha(header) if header else None
+        if not sha:
+            original = self.read(os.path.join(directory, 'original-commit'), 80)
+            sha = as_text(original).strip() if original else None
+        path = os.path.join(directory, 'patch')
+        data = self.read(path, MAX_PATCH_BYTES)
+        if data is None and mail_path:
+            path = mail_path
+            data = self.read(path, MAX_PATCH_BYTES)
+        return sha, path, data
 
     def blob(self, ref, path):
         if not _safe_components(path):
@@ -176,7 +203,7 @@ class Checkout(object):
         code, size = self.git('cat-file', '-s', spec)
         if code or int(size) > MAX_FILE_BYTES:
             raise UnreliableAnalysis('could not read the target blob within the size limit')
-        code, data = self.git('cat-file', 'blob', spec)
+        code, data = self.execute(self._git + ['cat-file', 'blob', spec], limit=MAX_FILE_BYTES)
         if code:
             raise UnreliableAnalysis('could not read the target blob')
         return data
@@ -185,7 +212,10 @@ class Checkout(object):
         return self.git('apply', '--check', '--verbose', '--reject', '--', path)
 
     def reverse_check(self, path):
-        code, _ = self.git('apply', '--reverse', '--check', '--', path)
+        code, _ = self.execute(
+            ['sh', '-c', 'exec "$@" >/dev/null 2>&1', 'sastre-reverse'] +
+            self._git + ['apply', '--reverse', '--check', '--', path]
+        )
         return code == 0
 
     def has_blob_at_other_path(self, head, patch):
@@ -205,11 +235,17 @@ class Checkout(object):
 
 
 def local_checkout(path):
-    def execute(args):
+    def execute(args, limit=MAX_DIAGNOSTIC_BYTES):
         process = subprocess.Popen(
             args, cwd=path, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
-        output = process.communicate()[0]
+        try:
+            output = process.stdout.read(limit + 1)
+        finally:
+            process.stdout.close()
+            process.wait()
+        if len(output) > limit:
+            raise UnreliableAnalysis('diagnostic output limit reached')
         return process.returncode, output
 
     return Checkout(execute)
@@ -268,6 +304,10 @@ class ConflictSuggestions(object):
         """Only --reject can change files before returning an apply error."""
         notices = set()
         try:
+            # Check the size on the host before running Git. Only transfer
+            # the diff when the probe actually reports a conflict.
+            if checkout.read(path, MAX_PATCH_BYTES, prefix=0) is None:
+                raise UnreliableAnalysis('the failing diff is unavailable')
             # --check --reject can exit zero while reporting rejected hunks.
             _, checked = checkout.check(path)
             failures = failed_hunks(as_text(checked))
@@ -288,11 +328,16 @@ class ConflictSuggestions(object):
             return
         try:
             failures = failed_hunks(output)
-            if failures:
+            snapshot, notices = before_reject
+            if failures or snapshot or notices:
                 self.conflict = True
-                snapshot, notices = before_reject
                 self.notices.update(notices)
                 if snapshot and snapshot.files:
+                    # The original failure can be localized. The LC_ALL=C
+                    # probe is the only one run on the unmodified checkout.
+                    if not failures:
+                        self.snapshots.append(snapshot)
+                        return
                     # Intersect the actual failures with the read-only probe.
                     files = []
                     for item in snapshot.files:
@@ -330,43 +375,33 @@ class ConflictSuggestions(object):
     def _capture(self, checkout, output, am=False, path=None):
         try:
             failures = failed_hunks(output)
-            if not failures:
-                return
-            self.conflict = True
             if len(self.snapshots) >= MAX_SNAPSHOTS:
                 self.notices.add('conflict snapshot limit reached')
                 return
-            head = checkout.head()
             sha = None
             if am:
-                code, raw = checkout.git('am', '--show-current-patch=raw')
-                if not code and len(raw) <= MAX_PATCH_BYTES:
-                    sha = mail_patch_sha(raw)
-                path = checkout.am_path('patch')
-                if not sha:
-                    original = checkout.read(checkout.am_path('original-commit'), 80)
-                    sha = as_text(original).strip() if original else None
-                if not sha:
-                    mail = checkout.read(checkout.am_path('{:04d}'.format(
-                        int(checkout.read(checkout.am_path('next'), 32) or 0)
-                    )), MAX_PATCH_BYTES)
-                    sha = mail_patch_sha(mail) if mail else None
-                # The state patch is the mailinfo-decoded diff actually used by am.
-                data = checkout.read(path, MAX_PATCH_BYTES)
-                if data is None and not code and len(raw) <= MAX_PATCH_BYTES:
-                    data = raw
+                sha, path, data = checkout.am_patch()
             else:
                 data = checkout.read(path, MAX_PATCH_BYTES)
             if not data:
+                if not failures:
+                    return
                 raise UnreliableAnalysis('the failing patch is unavailable')
-            if 'CONFLICT (' not in output and path:
+            # Probe in the C locale even if the deployment error is localized.
+            # A three-way merge can already have markers in the worktree.
+            if not failures or 'CONFLICT (' not in output:
                 if checkout.reverse_check(path):
+                    self.conflict = True
                     self.observations.add('the reverse check indicates that the patch is already applied')
                     return
                 _, checked = checkout.check(path)
                 checked_failures = failed_hunks(as_text(checked))
                 for filename, offsets in checked_failures.items():
                     failures[filename].update(offsets)
+            if not failures:
+                return
+            self.conflict = True
+            head = checkout.head()
             files = self._target_files(checkout, data, failures, head, self.notices, am)
             if not files:
                 self.notices.add('no supported failing hunks could be captured')
@@ -624,69 +659,92 @@ class Analyzer(object):
                 self.matches[number] = (pull, state, set())
             self.matches[number][2].add(evidence)
 
-    def _blame(self, ref, path, hunks, expected, mismatches):
-        missing = defaultdict(set)
+    def _verify_edits(self, sha, parents, path, expected, target, edits):
+        """Blame identifies the author of the expected text. Require the
+        target text to match the corresponding block in a parent as well.
+        """
+        if not parents:
+            return set()
+        after = self._file(sha, path, allow_missing=True)
+        if after is None:
+            return set()
+        after = _lines(after)
+        verified = set()
+        for parent in parents:
+            before = self._file(parent, path, allow_missing=True)
+            if before is None:
+                continue
+            before = _lines(before)
+            for span, difference in sorted(edits - verified):
+                if _history_explains(before, after, expected, target, difference):
+                    self._collect(Evidence(sha, path, span, (), difference.kind, 'MEDIUM'))
+                    verified.add((span, difference))
+            if verified == edits:
+                break
+        return verified
+
+    def _blame(self, ref, path, hunks, expected, target, mismatches):
+        lines = defaultdict(set)
         for hunk, differences in zip(hunks, mismatches):
             for difference in differences:
-                if difference.kind == 'delete':
-                    start = max(hunk.start - 1, difference.start)
-                    end = min(hunk.start - 1 + len(hunk.old), difference.end)
-                    missing[hunk.number].update(i + 1 for i in range(start, end) if expected[i].strip())
-        missing = {hunk: lines for hunk, lines in missing.items() if lines}
-        if not missing:
-            return
+                if difference.kind not in ('delete', 'replace'):
+                    continue
+                start = max(hunk.start - 1, difference.start)
+                end = min(hunk.start - 1 + len(hunk.old), difference.end)
+                for i in range(start, end):
+                    if expected[i].strip():
+                        lines[i + 1].add((_hunk_span(hunk), difference))
+        if not lines:
+            return set()
         blame = self._memo(self.blame_cache, (ref, path), self.github.get_blame, ref, path)
-        for hunk in hunks:
-            lines = missing.get(hunk.number, set())
-            by_sha = defaultdict(set)
-            for item in blame:
-                blame_sha = item['sha']
-                if not _is_sha(blame_sha):
-                    raise UnreliableAnalysis('GitHub returned an invalid blame commit')
-                by_sha[blame_sha].update(
-                    line for line in lines if item['start_line'] <= line <= item['end_line']
-                )
-            if lines.difference(*(by_sha.values())):
-                self.notices.add('GitHub blame did not cover all conflicting lines')
-            for sha, owned in sorted(by_sha.items()):
-                if owned:
-                    self._collect(Evidence(sha, path, _hunk_span(hunk),
-                                           tuple(sorted(owned)), 'missing-lines', 'HIGH'))
+        missing = defaultdict(set)
+        replacements = defaultdict(set)
+        for item in blame:
+            sha = item['sha']
+            if not _is_sha(sha):
+                raise UnreliableAnalysis('GitHub returned an invalid blame commit')
+            start = max(1, item['start_line'])
+            end = min(len(expected), item['end_line'])
+            for line in range(start, end + 1):
+                for span, difference in lines.pop(line, ()):
+                    if difference.kind == 'delete':
+                        missing[sha, span].add(line)
+                    else:
+                        replacements[sha].add((span, difference))
+        if lines:
+            self.notices.add('GitHub blame did not cover all conflicting lines')
+        for (sha, span), owned in sorted(missing.items()):
+            self._collect(Evidence(sha, path, span, tuple(sorted(owned)), 'missing-lines', 'HIGH'))
+        verified = set()
+        for sha, edits in sorted(replacements.items()):
+            pending = edits - verified
+            if pending:
+                verified.update(self._verify_edits(
+                    sha, self._parents(sha), path, expected, target, pending,
+                ))
+        return verified
 
-    def _from_history(self, ref, path, hunks, expected, target, mismatches, renamed):
+    def _from_history(self, ref, path, hunks, expected, target, edits, renamed):
         commits = self._history(path, ref)
         for commit in commits:
             sha = commit['sha']
             if not _is_sha(sha):
                 raise UnreliableAnalysis('GitHub returned an invalid history commit')
             parents = (self._parent_shas(commit) if 'parents' in commit else self._parents(sha))
-            if target is not None and not parents:
+            if target is not None:
+                self._verify_edits(sha, parents, path, expected, target, edits)
                 continue
             after = self._file(sha, path, allow_missing=True)
             if after is None:
                 continue
-            if target is None:
-                if not all(self._file(parent, path, allow_missing=True) is None for parent in parents):
-                    continue
-                after = _lines(after)
-                for hunk in hunks:
-                    same_block = len(_occurrences(after, hunk.old)) == 1
-                    confidence = 'HIGH' if same_block and not renamed else 'MEDIUM'
-                    kind = 'missing-path' if same_block else 'path-introduction'
-                    self._collect(Evidence(sha, path, _hunk_span(hunk), (), kind, confidence))
-            else:
-                after = _lines(after)
-                for parent in parents:
-                    before = self._file(parent, path, allow_missing=True)
-                    if before is None:
-                        continue
-                    before = _lines(before)
-                    for hunk, differences in zip(hunks, mismatches):
-                        for difference in differences:
-                            if difference.kind != 'delete' and _history_explains(
-                                    before, after, expected, target, difference):
-                                self._collect(Evidence(sha, path, _hunk_span(hunk), (),
-                                                       difference.kind, 'MEDIUM'))
+            if not all(self._file(parent, path, allow_missing=True) is None for parent in parents):
+                continue
+            after = _lines(after)
+            for hunk in hunks:
+                same_block = len(_occurrences(after, hunk.old)) == 1
+                confidence = 'HIGH' if same_block and not renamed else 'MEDIUM'
+                kind = 'missing-path' if same_block else 'path-introduction'
+                self._collect(Evidence(sha, path, _hunk_span(hunk), (), kind, confidence))
         if len(commits) == MAX_HISTORY:
             self.notices.add('file history limited to {} commits per path'.format(MAX_HISTORY))
 
@@ -723,12 +781,14 @@ class Analyzer(object):
         # evidence, even if Git could not place it after another hunk.
         mismatches = [list(_mismatches(alignment, hunk)) if not _occurrences(target, hunk.old)
                       else [] for hunk in hunks]
+        edits = {(_hunk_span(hunk), diff) for hunk, group in zip(hunks, mismatches)
+                 for diff in group if diff.kind != 'delete'}
         try:
-            self._blame(ref, path, hunks, expected, mismatches)
+            edits -= self._blame(ref, path, hunks, expected, target, mismatches)
         except _API_ERRORS as error:
             self._record_api_error(error)
-        if any(diff.kind != 'delete' for group in mismatches for diff in group):
-            self._from_history(ref, path, hunks, expected, target, mismatches, item.renamed)
+        if edits:
+            self._from_history(ref, path, hunks, expected, target, edits, item.renamed)
 
     def _record_api_error(self, error):
         if isinstance(error, Timeout) or (
