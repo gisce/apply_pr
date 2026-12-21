@@ -137,6 +137,10 @@ deployment keeps Git's original error message. The GitHub analysis runs from
 the Sastre machine after the usual failure handling, using the existing
 authentication.
 
+With `--auto-exit=false` or `--reject`, a successful manual resolution and
+deployment do not display dependency suggestions. Suggestions during manual
+resolution are a possible future enhancement.
+
 The analysis validates the patch's expected file contents against pinned
 revisions. It aligns the expected lines with the target and looks up the
 commits responsible for missing or replaced lines using GitHub blame. For a
@@ -179,9 +183,14 @@ worktree, including ignored files. If it cannot verify every path, or if
 the patch exceeds 128 distinct paths or 16 KiB of path arguments, it reports
 an incomplete diagnosis and skips the reverse check.
 Git check output is limited to 64 KiB per diagnostic command, including over
-SSH. Target files are limited to 256 KiB and 4,000 lines. A deployment has a
-diagnostic budget of 36 HTTP requests and 35 seconds after capture. An
-in-flight GitHub request can continue until the client's 30-second timeout.
+SSH. Target files are limited to 256 KiB and 4,000 lines. The first capture
+starts a shared 10-second deadline for all capture commands in the deployment,
+including the preliminary `--reject` check. SSH capture also needs a remote
+`timeout` that supports killing a process group. If capture times out or
+timeout support is unavailable, an unsuccessful deployment reports incomplete
+diagnostics and keeps its original error and cleanup. The GitHub analysis has
+its own budget of 36 HTTP requests and 35 seconds. An in-flight GitHub request
+can continue until the client's 30-second timeout.
 
 Blame tracks the surviving lines of a file. Deleted code, ambiguous repeated
 blocks, divergent client changes, and renames without matching content may

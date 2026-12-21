@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from collections import Counter
 from contextlib import contextmanager
@@ -14,6 +15,7 @@ from contextlib import contextmanager
 from click.testing import CliRunner
 from requests import Response
 from requests.exceptions import HTTPError, Timeout
+from six.moves import shlex_quote
 
 from apply_pr import cli, conflict_suggestion as suggestions, fabfile, local
 from apply_pr.patch_utils import filter_patch_paths, parse_file_patches
@@ -26,6 +28,7 @@ BASE = 'start\nanchor\nreturn 1\nfinish\n'
 DEP_1 = 'start\nanchor\nprepare one\nreturn 1\nfinish\n'
 DEP_2 = 'start\nanchor\nprepare one\nprepare two\nreturn 1\nfinish\n'
 SHA = re.compile(br'^([0-9a-f]{40}) \d+ (\d+)(?: \d+)?$', re.MULTILINE)
+CAPTURE_TIMEOUT = 'diagnostic capture timed out'
 
 
 @contextmanager
@@ -151,6 +154,14 @@ class GitFixture(unittest.TestCase):
         self.snapshots = []
         self.statuses = []
         self.remote_commands = []
+        transport = replace(fabfile, _run_diagnostic=self._diagnostic_command)
+        transport.__enter__()
+        self.addCleanup(transport.__exit__, None, None, None)
+
+    def _diagnostic_command(self, pipeline, sudo_user, wire_limit, remaining):
+        command = fabfile._timed_remote_command('sh -c ' + shlex_quote(pipeline), remaining)
+        result = self._sudo(command)
+        return result.return_code, result.encode('utf-8')
 
     def changes(self, version, name, path=PATH):
         write(self.upstream, path, version)
@@ -819,6 +830,101 @@ class GitFixture(unittest.TestCase):
             self.assertEqual([], self.analyze(conflict))
             self.assertFalse(self.github.calls)
 
+    def test_local_am_timeout_kills_clean_filter_and_preserves_original_error(self):
+        mail = self._replacement_mail()
+        write(self.target, '.gitattributes', '*.py filter=slow\n')
+        commit(self.target, 'Set filter attribute')
+        head = self.target_head()
+        write(self.target, PATH, 'after\n')
+        marker = shlex_quote(os.path.join(self.tmp, 'filter.pid'))
+        # The real git am and abort use a fast filter. Only the diagnostic's
+        # Git environment triggers the hanging worktree comparison.
+        git(self.target, 'config', 'filter.slow.clean',
+            'if [ "$GIT_OPTIONAL_LOCKS" = 0 ]; then '
+            'sleep 5 & echo $! > {}; wait; else cat; fi'.format(marker))
+        with self.assertRaises(local.LocalApplyError) as original:
+            local._apply_patches(self.target, [mail], auto_exit=True)
+
+        conflict = suggestions.ConflictSuggestions('gisce', 'erp', 10600)
+        with replace(suggestions, CAPTURE_SECONDS=0.8):
+            with self.assertRaises(local.LocalApplyError) as raised:
+                local._apply_patches(self.target, [mail], auto_exit=True, suggestions=conflict)
+
+        self.assertIn(CAPTURE_TIMEOUT, conflict.notices)
+        self.assertEqual(as_text(original.exception), as_text(raised.exception))
+        self.assertEqual(head, self.target_head())
+        self.assertFalse(os.path.exists(os.path.join(self.target, '.git', 'rebase-apply')))
+        self.assert_process_stopped(int(read(self.tmp, 'filter.pid')))
+
+    def assert_process_stopped(self, pid):
+        # A killed orphan can briefly be a zombie until its new parent reaps it.
+        process = subprocess.Popen(['ps', '-o', 'stat=', '-p', str(pid)],
+                                   stdout=subprocess.PIPE)
+        state = process.communicate()[0].strip()
+        self.assertTrue(not state or state.startswith(b'Z'), state)
+
+    def test_remote_apply_timeout_terminates_command_and_restores_stash(self):
+        _, self.base = self.stack()
+        self.head = self.finish_patch()
+        write(self.target, 'patches/10600/10600.diff', self.diff(self.base, self.head))
+        write(self.target, PATH, DEP_2)
+        marker = shlex_quote(os.path.join(self.tmp, 'remote.pid'))
+        commands = []
+
+        def execute(pipeline, sudo_user, wire_limit, remaining):
+            commands.append(pipeline)
+            # Delay the reverse probe inside the remote watchdog.
+            pipeline = pipeline.replace('env LC_ALL=C', 'sleep 5 & echo $! > {}; wait; env LC_ALL=C'
+                                        .format(marker))
+            return self._diagnostic_command(pipeline, sudo_user, wire_limit, remaining)
+
+        self.assertFalse(self._remote(as_diff=True))
+        original_error = self.statuses[-1][1]['description']
+        self.statuses[:] = []
+        with replace(suggestions, CAPTURE_SECONDS=0.8,
+                     present=lambda candidates, notices, observations: self.notices.update(notices)), replace(
+                fabfile, _run_diagnostic=execute):
+            self.assertFalse(self._remote(as_diff=True, conflict_suggestion=True))
+
+        self.assertIn(CAPTURE_TIMEOUT, self.notices)
+        self.assertEqual(['pending', 'error'], [state for state, _ in self.statuses])
+        self.assertEqual(original_error, self.statuses[-1][1]['description'])
+        self.assertEqual(DEP_2.encode('utf-8'), read(self.target, PATH))
+        self.assertEqual(b'', git(self.target, 'stash', 'list'))
+        self.assertTrue(any('--reverse' in command for command in commands))
+        self.assertFalse(self.github.calls)
+        self.assert_process_stopped(int(read(self.tmp, 'remote.pid')))
+
+    def test_preliminary_reject_timeout_preserves_successful_manual_resolution(self):
+        _, self.base = self.stack()
+        write(self.upstream, OTHER, 'partial diff succeeded\n')
+        self.head = self.finish_patch()
+        checkout = suggestions.local_checkout
+        original_capture = suggestions.ConflictSuggestions.before_reject
+        notices = []
+
+        def slow_capture(conflict, diagnostic, path):
+            diagnostic.check = lambda path: diagnostic.execute(['sh', '-c', 'exec sleep 5'])
+            snapshot, warnings = original_capture(conflict, diagnostic, path)
+            notices.extend(warnings)
+            return snapshot, warnings
+
+        def resolve(message):
+            self.assertIn('rejected', message)
+            os.unlink(os.path.join(self.target, PATH + '.rej'))
+            write(self.target, PATH, 'manually resolved\n')
+
+        with replace(suggestions, CAPTURE_SECONDS=0.3), replace(
+                suggestions.ConflictSuggestions, before_reject=slow_capture,
+                report=lambda conflict: self.fail('unexpected dependency report')):
+            self.assertTrue(self._sastre(self._local, as_diff=True, reject=True,
+                                         conflict_suggestion=True, input_func=resolve))
+        self.assertEqual([CAPTURE_TIMEOUT], notices)
+        self.assertEqual(b'manually resolved\n', read(self.target, PATH))
+        self.assertEqual(b'partial diff succeeded\n', read(self.target, OTHER))
+        self.assertFalse(self.github.calls)
+        self.assertEqual(['pending', 'success'], [state for state, _ in self.statuses])
+
     def test_apply_checks_use_worktree_and_cached_checks_use_index(self):
         mail = self._replacement_mail()
         write(self.target, PATH, 'after\n')
@@ -1159,6 +1265,77 @@ class RemoteResult(type('')):
         result.failed = code != 0
         result.return_code = code
         return result
+
+
+class CaptureDeadlineTest(unittest.TestCase):
+    def test_commands_share_one_deadline_including_wait_after_stdout_closes(self):
+        checkout = suggestions.local_checkout(tempfile.gettempdir())
+        with replace(suggestions, CAPTURE_SECONDS=0.6):
+            self.assertEqual((0, b'first'), checkout.execute(
+                ['sh', '-c', 'sleep 0.35; printf first']
+            ))
+            with self.assertRaises(suggestions.UnreliableAnalysis) as raised:
+                # This command can finish within 0.6 seconds in isolation.
+                # It closes stdout before it exits to exercise process waiting.
+                checkout.execute(['sh', '-c', 'exec >/dev/null 2>&1; exec sleep 0.35'])
+            self.assertEqual(CAPTURE_TIMEOUT, as_text(raised.exception))
+
+    def test_ssh_client_deadline_bounds_stalled_exec_acknowledgement(self):
+        started = threading.Event()
+        release = threading.Event()
+        closed = threading.Event()
+
+        class Channel(object):
+            def set_combine_stderr(self, value):
+                pass
+
+            def exec_command(self, command):
+                started.set()
+                release.wait(5)
+
+            def shutdown_write(self):
+                pass
+
+            def close(self):
+                closed.set()
+
+        class Transport(object):
+            def open_session(self, timeout):
+                return Channel()
+
+        class Client(object):
+            def get_transport(self):
+                return Transport()
+
+        host = fabfile.normalize_to_string('example.test')
+        with fabfile.settings(host_string=host), replace(
+                fabfile, connections={host: Client()}, USE_SUDO=False), replace(
+                suggestions, CAPTURE_SECONDS=0.25):
+            checkout = fabfile._diagnostic_checkout('erp')
+            try:
+                with self.assertRaises(suggestions.UnreliableAnalysis) as raised:
+                    checkout.git('rev-parse', 'HEAD')
+                self.assertEqual(CAPTURE_TIMEOUT, as_text(raised.exception))
+                self.assertTrue(started.is_set())
+                self.assertFalse(closed.is_set())
+            finally:
+                release.set()
+                self.assertTrue(closed.wait(1))
+
+    def test_remote_capture_skips_commands_without_timeout(self):
+        def execute(pipeline, sudo_user, wire_limit, remaining):
+            command = fabfile._timed_remote_command('sh -c ' + shlex_quote(pipeline), remaining)
+            process = subprocess.Popen(
+                ['/bin/sh', '-c', 'PATH=/nonexistent; ' + command],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            data = process.communicate()[0]
+            return process.returncode, data
+
+        with replace(fabfile, _run_diagnostic=execute):
+            with self.assertRaises(suggestions.UnreliableAnalysis) as raised:
+                fabfile._diagnostic_checkout('erp').execute(['/bin/echo', 'unexpected command'])
+        self.assertIn('remote diagnostic timeout support is unavailable', as_text(raised.exception))
 
 
 class RequestBudgetTest(unittest.TestCase):

@@ -11,13 +11,20 @@ import os
 import io
 import re
 import pprint
+import socket
+import threading
+import time
 
 from base64 import b64decode
 import six
 from fabric.api import local, run, cd, put, settings, abort, sudo, hide, task, env, prefix
-from fabric.operations import open_shell, prompt
+from fabric.auth import get_password
+from fabric.network import normalize, normalize_to_string
+from fabric.operations import (
+    open_shell, prompt, _prefix_commands, _prefix_env_vars, _shell_wrap, _sudo_prefix,
+)
 from fabric.contrib import files
-from fabric.state import output
+from fabric.state import connections, output
 from fabric.exceptions import NetworkError
 from fabric import colors
 from osconf import config_from_environment
@@ -26,7 +33,7 @@ from os.path import isdir
 import requests
 from io import BytesIO
 from six import string_types, PY2
-from six.moves import shlex_quote
+from six.moves import queue, shlex_quote
 from tqdm import tqdm
 if PY2:
     input = raw_input
@@ -37,7 +44,7 @@ from collections import OrderedDict
 
 from apply_pr.patch_utils import append_pr_url, filter_patch_paths
 from apply_pr.conflict_suggestion import (
-    MAX_DIAGNOSTIC_BYTES, Checkout, ConflictSuggestions, DiffRefs, UnreliableAnalysis,
+    Checkout, ConflictSuggestions, DiffRefs, UnreliableAnalysis,
 )
 from apply_pr.exceptions import ApplyError
 from apply_pr.console import (
@@ -100,22 +107,100 @@ def _sudo_checked(command, sudo_user='erp', action='Remote command'):
     return result
 
 
+def _timed_remote_command(command, remaining, sudo_prefix=''):
+    seconds = int(remaining() * 1000)
+    if not seconds:
+        raise UnreliableAnalysis('diagnostic capture timed out')
+    # GNU timeout runs the entire shell in a separate process group. A hard
+    # signal also stops filters that ignore SIGTERM.
+    return '{}timeout --signal=KILL {:.3f}s {}; exit $?'.format(
+        sudo_prefix, seconds / 1000.0, command,
+    )
+
+
+def _run_diagnostic(pipeline, sudo_user, wire_limit, remaining):
+    # Reuse the deployment's connection and sudo credentials. A dedicated
+    # channel avoids Fabric's interactive stdin reader during failure handling.
+    host = env.host_string
+    client = connections.get(normalize_to_string(host))
+    if client is None:
+        raise UnreliableAnalysis('the diagnostic SSH connection is unavailable')
+    transport = client.get_transport()
+    password = get_password(*normalize(host)) if USE_SUDO else None
+    prompt_bytes = env.sudo_prompt.encode('utf-8')
+    pipeline = _prefix_env_vars(_prefix_commands(pipeline, 'remote'))
+    command = (_shell_wrap(pipeline, env.get('shell_escape', True)) if env.use_shell
+               else 'sh -c ' + shlex_quote(pipeline))
+    sudo_prefix = _sudo_prefix(sudo_user) if USE_SUDO else ''
+    result = queue.Queue()
+
+    def exchange():
+        try:
+            channel = transport.open_session(timeout=remaining())
+            try:
+                # The exec acknowledgement and channel close can block in
+                # Paramiko independently of the read and session timeouts.
+                channel.set_combine_stderr(True)
+                channel.exec_command(_timed_remote_command(command, remaining, sudo_prefix))
+                if not password:
+                    channel.shutdown_write()
+                data = b''
+                sent_password = False
+                while len(data) <= wire_limit:
+                    channel.settimeout(remaining())
+                    chunk = channel.recv(min(4096, wire_limit + 1 - len(data)))
+                    if not chunk:
+                        result.put((channel.recv_exit_status(), data, None))
+                        return
+                    data += chunk
+                    if (password and not sent_password and b'SASTRE-READ\n' not in data
+                            and data.endswith(prompt_bytes)):
+                        channel.sendall((password + '\n').encode('utf-8'))
+                        channel.shutdown_write()
+                        sent_password = True
+                raise UnreliableAnalysis('diagnostic output limit reached')
+            finally:
+                channel.close()
+        except Exception as error:
+            result.put((None, None, error))
+
+    worker = threading.Thread(target=exchange)
+    worker.daemon = True
+    worker.start()
+    while True:
+        try:
+            code, data, error = result.get_nowait()
+            break
+        except queue.Empty:
+            time.sleep(min(0.01, remaining()))
+    remaining()
+    if isinstance(error, socket.timeout):
+        raise UnreliableAnalysis('diagnostic capture timed out')
+    if error is not None:
+        raise error
+    return code, data
+
+
 def _diagnostic_checkout(sudo_user):
-    def execute(args, limit=MAX_DIAGNOSTIC_BYTES):
+    def execute(args, limit, remaining):
         command = ' '.join(shlex_quote(arg) for arg in args)
-        # Bound both streams before base64 and Fabric. Reserve five bytes for
+        # Bound both streams before base64 and SSH. Reserve five bytes for
         # the status trailer and one extra byte to detect truncation.
-        with settings(warn_only=True), hide('output', 'warnings', 'running'):
-            result = sudo(
-                "printf '\\nSASTRE-READ\\n'; "
-                "{{ {} 2>&1; printf '\\n%03d\\n' \"$?\"; }} | head -c {} | base64".format(
-                    command, limit + 6,
-                ),
-                user=sudo_user, pty=False, combine_stderr=False,
-            )
-        if result.failed:
-            return result.return_code, b''
-        data = b64decode(as_text(result).rsplit('SASTRE-READ\n', 1)[1].encode('ascii'))
+        pipeline = (
+            "printf '\\nSASTRE-READ\\n'; "
+            "{{ {} </dev/null 2>&1; printf '\\n%03d\\n' \"$?\"; }} | head -c {} | base64"
+        ).format(command, limit + 6)
+        # Account for base64 expansion, line wraps, and any SSH or sudo banner.
+        encoded = 4 * ((limit + 8) // 3)
+        code, data = _run_diagnostic(pipeline, sudo_user, encoded + encoded // 76 + 1024,
+                                     remaining)
+        if code in (124, 137):
+            raise UnreliableAnalysis('diagnostic capture timed out')
+        if code in (125, 126, 127):
+            raise UnreliableAnalysis('remote diagnostic timeout support is unavailable')
+        if code or b'SASTRE-READ\n' not in data:
+            raise UnreliableAnalysis('could not run the SSH diagnostic command')
+        data = b64decode(data.rsplit(b'SASTRE-READ\n', 1)[1])
         if len(data) > limit + 5:
             raise UnreliableAnalysis('diagnostic output limit reached')
         output, status = data[:-1].rsplit(b'\n', 1)

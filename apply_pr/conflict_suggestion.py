@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
 from __future__ import absolute_import, unicode_literals
 
+import errno
 import hashlib
 import logging
 import os
 import re
+import select
+import signal
 import subprocess
+import threading
 import time
 from collections import defaultdict, namedtuple
 from difflib import SequenceMatcher
@@ -36,6 +40,7 @@ MAX_CANDIDATES = 8
 MAX_SNAPSHOTS = 3
 MAX_REQUESTS = 36
 MAX_SECONDS = 35
+CAPTURE_SECONDS = 10
 _clock = getattr(time, 'monotonic', time.time)
 _SHA = re.compile(r'^[0-9a-f]{40}$')
 _PATCH_FAILED = re.compile(r'^error: patch failed: (.+):(\d+)\s*$', re.MULTILINE)
@@ -60,6 +65,31 @@ class BudgetExhausted(Exception):
 
 class UnreliableAnalysis(Exception):
     pass
+
+
+class CaptureDeadline(object):
+    """Share one execution deadline across all probes for a deployment."""
+
+    def __init__(self):
+        self.deadline = None
+
+    @staticmethod
+    def clock():
+        # POSIX times() gives elapsed time on Python 2, where monotonic is absent.
+        if hasattr(time, 'monotonic'):
+            return time.monotonic()
+        if os.name == 'posix':
+            return os.times()[4]
+        raise UnreliableAnalysis('diagnostic timeout support is unavailable')
+
+    def remaining(self):
+        now = self.clock()
+        if self.deadline is None:
+            self.deadline = now + CAPTURE_SECONDS
+        seconds = self.deadline - now
+        if seconds <= 0:
+            raise UnreliableAnalysis('diagnostic capture timed out')
+        return seconds
 
 
 def _is_sha(value):
@@ -146,7 +176,11 @@ class Checkout(object):
     _git = ['env', 'LC_ALL=C', 'GIT_OPTIONAL_LOCKS=0', 'GIT_NO_LAZY_FETCH=1', 'git']
 
     def __init__(self, execute):
-        self.execute = execute
+        self._execute = execute
+        self.deadline = CaptureDeadline()
+
+    def execute(self, args, limit=MAX_DIAGNOSTIC_BYTES):
+        return self._execute(args, limit, self.deadline.remaining)
 
     def git(self, *args):
         return self.execute(self._git + list(args))
@@ -321,18 +355,56 @@ class Checkout(object):
 
 
 def local_checkout(path):
-    def execute(args, limit=MAX_DIAGNOSTIC_BYTES):
+    def execute(args, limit, remaining):
+        if not hasattr(os, 'setsid') or not hasattr(os, 'killpg'):
+            raise UnreliableAnalysis('diagnostic timeout support is unavailable')
+        session = {'preexec_fn': os.setsid} if six.PY2 else {'start_new_session': True}
+        remaining()
+        # Change directory inside the child session so even a stalled checkout
+        # filesystem can be abandoned without waiting for Popen's startup.
         process = subprocess.Popen(
-            args, cwd=path, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            ['/bin/sh', '-c', 'CDPATH= cd -- "$1" && shift && exec "$@" </dev/null',
+             'sastre-capture', path] + args,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **session
         )
+        chunks = []
+        unread = limit + 1
+        fd = process.stdout.fileno()
         try:
-            output = process.stdout.read(limit + 1)
+            while unread:
+                try:
+                    ready, _, _ = select.select([fd], [], [], remaining())
+                    if not ready:
+                        raise UnreliableAnalysis('diagnostic capture timed out')
+                    chunk = os.read(fd, min(unread, 65536))
+                except (select.error, OSError) as error:
+                    if error.args[0] != errno.EINTR:
+                        raise
+                    continue
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                unread -= len(chunk)
+            if not unread:
+                raise UnreliableAnalysis('diagnostic output limit reached')
+            while process.poll() is None:
+                time.sleep(min(0.001, remaining()))
+            remaining()
+            return process.returncode, b''.join(chunks)
         finally:
+            if process.returncode is None:
+                # The child may have left descendants holding its output open.
+                # Never block on waitpid after killing the process group.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError as error:
+                    if error.errno != errno.ESRCH:
+                        logger.debug('Could not terminate diagnostic process group', exc_info=True)
+                if process.poll() is None:
+                    reaper = threading.Thread(target=process.wait)
+                    reaper.daemon = True
+                    reaper.start()
             process.stdout.close()
-            process.wait()
-        if len(output) > limit:
-            raise UnreliableAnalysis('diagnostic output limit reached')
-        return process.returncode, output
 
     return Checkout(execute)
 
@@ -375,6 +447,7 @@ class ConflictSuggestions(object):
         self.notices = set()
         self.observations = set()
         self.conflict = False
+        self.capture_deadline = CaptureDeadline()
 
     def record_pull(self, pull):
         try:
@@ -390,6 +463,7 @@ class ConflictSuggestions(object):
         """Only --reject can change files before returning an apply error."""
         notices = set()
         try:
+            checkout.deadline = self.capture_deadline
             # Check the size on the host before running Git. Only transfer
             # the diff when the probe actually reports a conflict.
             if checkout.read(path, MAX_PATCH_BYTES, prefix=0) is None:
@@ -460,6 +534,7 @@ class ConflictSuggestions(object):
 
     def _capture(self, checkout, output, am=False, path=None):
         try:
+            checkout.deadline = self.capture_deadline
             failures = failed_hunks(output)
             if len(self.snapshots) >= MAX_SNAPSHOTS:
                 self.notices.add('conflict snapshot limit reached')
