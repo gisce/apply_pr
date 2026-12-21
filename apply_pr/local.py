@@ -15,6 +15,7 @@ from fabric import colors
 from tqdm import tqdm
 
 from apply_pr.exceptions import ApplyError
+from apply_pr.conflict_suggestion import ConflictSuggestions, local_checkout
 from apply_pr.console import (
     as_text as _as_text, console_message, log_error,
     print_message as _print_message,
@@ -167,7 +168,7 @@ def _select_patches(workdir, pr_number, from_number=0):
 
 def _apply_patches(
     checkout, patches, auto_exit=True, input_func=None, squash=False,
-    pr_number=None
+    pr_number=None, suggestions=None
 ):
     input_func = input_func or console_input
     progress = tqdm(total=len(patches), desc='   Applying')
@@ -197,6 +198,8 @@ def _apply_patches(
             if 'git config --global user.email' in result.output:
                 _log_error('Need to configure git for this user')
                 raise LocalApplyError(result.output.strip())
+            if suggestions:
+                suggestions.capture_am(local_checkout(checkout), result.output)
             if auto_exit:
                 _run_git(checkout, ['am', '--abort'], check=False)
                 logger.error('Aborting deploy and go back')
@@ -217,7 +220,7 @@ def _apply_patches(
 
 
 def _apply_diff(
-    checkout, diff_path, pr_number, reject=False, input_func=None
+    checkout, diff_path, pr_number, reject=False, input_func=None, suggestions=None
 ):
     input_func = input_func or console_input
     arguments = ['apply']
@@ -225,7 +228,13 @@ def _apply_diff(
         arguments.append('--reject')
     arguments.append(diff_path)
     _print_message(colors.green('Applying diff {}'.format(diff_path)))
+    before_reject = (
+        suggestions.before_reject(local_checkout(checkout), diff_path)
+        if reject and suggestions else None
+    )
     result = _run_git(checkout, arguments, check=False)
+    if result.failed and suggestions:
+        suggestions.capture_diff(local_checkout(checkout), result.output, diff_path, before_reject)
     if result.failed and not reject:
         raise LocalApplyError(result.output.strip())
     if result.failed:
@@ -271,13 +280,17 @@ def apply_pr(
     src='/home/erp/src', owner='gisce', repository='erp', auto_exit=False,
     force_name=None, re_deploy=False, as_diff=False, environment='pro',
     reject=False, skip_rolling_check=False, no_set_label=False,
-    input_func=None, squash=False, skip_directory_pattern=None
+    input_func=None, squash=False, skip_directory_pattern=None,
+    conflict_suggestion=False,
 ):
     """Apply a GitHub pull request directly to a local checkout."""
     repository_name = force_name or repository
     checkout = repository_path(src, repository_name)
     hostname = hostname or socket.gethostname()
     input_func = input_func or console_input
+    suggestions = ConflictSuggestions(owner, repository, pr_number) if conflict_suggestion else None
+    diff_tracking = {'suggestions': suggestions} if suggestions and as_diff else {}
+    patch_tracking = {'suggestions': suggestions} if suggestions and not as_diff else {}
 
     try:
         validate_repository(
@@ -313,6 +326,7 @@ def apply_pr(
             hostname=hostname,
             owner=owner,
             repository=repository,
+            **diff_tracking
         )
     except Exception as error:
         _log_error(error)
@@ -343,6 +357,7 @@ def apply_pr(
                     pr_number, owner=owner, repository=repository,
                     from_commit=from_commit,
                     skip_directory_pattern=skip_directory_pattern,
+                    **diff_tracking
                 )
             else:
                 backend.export_patches_from_github(
@@ -351,6 +366,7 @@ def apply_pr(
                     owner=owner,
                     repository=repository,
                     skip_directory_pattern=skip_directory_pattern,
+                    **patch_tracking
                 )
 
         if as_diff:
@@ -369,6 +385,7 @@ def apply_pr(
                     pr_number,
                     reject=reject,
                     input_func=input_func,
+                    suggestions=suggestions,
                 )
             else:
                 _tqdm_write(colors.green('Nothing to commit! Continue'))
@@ -392,6 +409,7 @@ def apply_pr(
                     input_func=input_func,
                     squash=squash,
                     pr_number=pr_number,
+                    suggestions=suggestions,
                 )
             else:
                 _tqdm_write(colors.green('Nothing to commit! Continue'))
@@ -418,6 +436,8 @@ def apply_pr(
             no_set_label,
         )
         _tqdm_write(colors.red('Deploy failure \U0001F680'))
+        if suggestions:
+            suggestions.report()
         return False
     finally:
         shutil.rmtree(workdir)
