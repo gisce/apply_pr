@@ -762,6 +762,7 @@ class GitFixture(unittest.TestCase):
         _, dep = self.stack()
         self.series = [self.finish_patch()]
         self.write_patches(os.path.join(self.target, 'patches', '10600'))
+        write(self.target, OTHER, 'unrelated local edit\n')
         self.github.before_query = lambda: self.assertFalse(
             os.path.exists(os.path.join(self.target, '.git', 'rebase-apply'))
         )
@@ -769,6 +770,143 @@ class GitFixture(unittest.TestCase):
         self.assertEqual(self.root, self.target_head())
         self.assertEqual([10500], [candidate.number for candidate in self.candidates])
         self.assertIn('patch failed', self.statuses[-1][1]['description'])
+        checks = [cmd for cmd, _ in self.remote_commands if '--check' in cmd]
+        self.assertEqual(2, len(checks))
+        self.assertTrue(all('--cached' in cmd for cmd in checks))
+        self.assertEqual(b'unrelated local edit\n', read(self.target, OTHER))
+
+    def _replacement_mail(self):
+        self.changes('before\n', 'Base of replacement')
+        head = self.changes('after\n', 'Replace before with after')
+        write(self.tmp, 'replace.patch', git(self.upstream, 'format-patch', '-1', '--stdout', head))
+        write(self.target, PATH, 'before\n')
+        commit(self.target, 'Target before replacement')
+        return os.path.join(self.tmp, 'replace.patch')
+
+    def test_am_mismatch_preserves_error_and_aborts_locally_and_over_ssh(self):
+        mail = self._replacement_mail()
+        write(self.target, PATH, 'after\n')
+        head = self.target_head()
+        # Exercise the applier directly, after local preflight. Compare against
+        # the complete error from the same deployment without diagnostics.
+        calls = []
+        with replace(local, local_checkout=calls.append):
+            with self.assertRaises(local.LocalApplyError) as original:
+                local._apply_patches(self.target, [mail], auto_exit=True)
+        self.assertFalse(calls)
+        self.assertIn(PATH, as_text(original.exception))
+        for remote in (False, True):
+            conflict = suggestions.ConflictSuggestions('gisce', 'erp', 10600)
+            if remote:
+                applier = fabfile.GitApplier([mail], conflict)
+                applier.auto_exit = True
+                with replace(fabfile, sudo=self._sudo), self.assertRaises(fabfile.GitHubException) as error:
+                    applier.run()
+                self.assertIn('git am --abort', [cmd for cmd, _ in self.remote_commands])
+            else:
+                with self.assertRaises(local.LocalApplyError) as error:
+                    local._apply_patches(self.target, [mail], auto_exit=True, suggestions=conflict)
+            self.assertEqual(as_text(original.exception), as_text(error.exception).strip())
+            self.assertEqual(head, self.target_head())
+            self.assertEqual(b'before\n', git(self.target, 'show', ':' + PATH))
+            self.assertEqual(b'after\n', read(self.target, PATH))
+            self.assertFalse(os.path.exists(os.path.join(self.target, '.git', 'rebase-apply')))
+            self.assertTrue(conflict.conflict)
+            self.assertFalse(conflict.snapshots)
+            self.assertTrue(any('worktree' in msg and 'index' in msg
+                                for msg in conflict.notices | conflict.observations))
+            self.assertFalse(any('already applied' in msg for msg in conflict.observations))
+            self.assertEqual([], self.analyze(conflict))
+            self.assertFalse(self.github.calls)
+
+    def test_apply_checks_use_worktree_and_cached_checks_use_index(self):
+        mail = self._replacement_mail()
+        write(self.target, PATH, 'after\n')
+        index = read(self.target, '.git/index')
+        with replace(fabfile, sudo=self._sudo):
+            for checkout in (suggestions.local_checkout(self.target), fabfile._diagnostic_checkout('erp')):
+                self.assertFalse(checkout.reverse_check(mail, cached=True))
+                _, checked = checkout.check(mail, cached=True)
+                self.assertFalse(suggestions.failed_hunks(as_text(checked)))
+                self.assertTrue(checkout.reverse_check(mail))
+                _, checked = checkout.check(mail)
+                self.assertIn(PATH, suggestions.failed_hunks(as_text(checked)))
+                conflict = suggestions.ConflictSuggestions('gisce', 'erp', 10600)
+                conflict.capture_diff(checkout, as_text(checked), mail)
+                self.assertTrue(any('already applied' in msg for msg in conflict.observations))
+        self.assertEqual(index, read(self.target, '.git/index'))
+        self.assertEqual(b'after\n', read(self.target, PATH))
+
+    def test_cached_probes_do_not_restore_missing_worktree_files(self):
+        mail = self._replacement_mail()
+        filename = os.path.join(self.target, PATH)
+        os.unlink(filename)
+        index = read(self.target, '.git/index')
+        with replace(fabfile, sudo=self._sudo):
+            for checkout in (suggestions.local_checkout(self.target), fabfile._diagnostic_checkout('erp')):
+                checkout.check(mail, cached=True)
+                checkout.reverse_check(mail, cached=True)
+                self.assertFalse(os.path.exists(filename))
+                self.assertEqual(index, read(self.target, '.git/index'))
+
+    def test_am_reverse_check_recognizes_a_really_applied_patch(self):
+        mail = self._replacement_mail()
+        git(self.target, 'am', mail)
+        result = local._run_git(self.target, ['am', mail], check=False)
+        self.assertTrue(result.failed)
+        self.addCleanup(git, self.target, 'am', '--abort')
+        index = read(self.target, '.git/index')
+        with replace(fabfile, sudo=self._sudo):
+            for checkout in (suggestions.local_checkout(self.target), fabfile._diagnostic_checkout('erp')):
+                conflict = suggestions.ConflictSuggestions('gisce', 'erp', 10600)
+                conflict.capture_am(checkout, result.output)
+                self.assertTrue(any('already applied' in msg for msg in conflict.observations))
+                self.assertFalse(conflict.snapshots)
+        self.assertEqual(index, read(self.target, '.git/index'))
+        self.assertEqual(b'after\n', read(self.target, PATH))
+
+    def test_am_deletion_of_untracked_file_is_an_index_mismatch(self):
+        os.unlink(os.path.join(self.upstream, PATH))
+        head = commit(self.upstream, 'Delete file')
+        write(self.tmp, 'delete.patch', git(self.upstream, 'format-patch', '-1', '--stdout', head))
+        git(self.target, 'rm', '--cached', '--', PATH)
+        git(self.target, 'commit', '-qm', 'Keep file only in worktree')
+        mail = os.path.join(self.tmp, 'delete.patch')
+        result = local._run_git(self.target, ['am', mail], check=False)
+        self.assertTrue(result.failed)
+        self.addCleanup(git, self.target, 'am', '--abort')
+        with replace(fabfile, sudo=self._sudo):
+            for checkout in (suggestions.local_checkout(self.target), fabfile._diagnostic_checkout('erp')):
+                self.assertTrue(checkout.reverse_check(mail, cached=True))
+                conflict = suggestions.ConflictSuggestions('gisce', 'erp', 10600)
+                conflict.capture_am(checkout, result.output)
+                self.assertTrue(any('worktree' in msg and 'index' in msg for msg in conflict.notices))
+                self.assertFalse(conflict.observations)
+                self.assertFalse(conflict.snapshots)
+        self.assertEqual(BASE.encode('utf-8'), read(self.target, PATH))
+
+    def test_three_way_am_uses_unmerged_paths_and_head_without_apply_checks(self):
+        mail = self._replacement_mail()
+        write(self.target, PATH, 'other\n')
+        commit(self.target, 'Conflicting target')
+        result = local._run_git(self.target, ['am', '--3way', mail], check=False)
+        self.assertTrue(result.failed)
+        self.addCleanup(git, self.target, 'am', '--abort')
+        self.assertTrue(git(self.target, 'ls-files', '-u'))
+        index, markers = read(self.target, '.git/index'), read(self.target, PATH)
+        with replace(fabfile, sudo=self._sudo):
+            for checkout in (suggestions.local_checkout(self.target), fabfile._diagnostic_checkout('erp')):
+                for output in (result.output, 'CONFLICTE (contingut)'):
+                    conflict = suggestions.ConflictSuggestions('gisce', 'erp', 10600)
+                    conflict.capture_am(checkout, output)
+                    snapshot, = conflict.snapshots
+                    item, = snapshot.files
+                    self.assertEqual(PATH, item.patch.old_path)
+                    self.assertEqual(b'other\n', item.target)
+                    self.assertFalse(conflict.observations)
+        self.assertFalse(any('--check' in cmd for cmd, _ in self.remote_commands))
+        self.assertEqual(index, read(self.target, '.git/index'))
+        self.assertEqual(markers, read(self.target, PATH))
 
     def test_remote_flag_disabled_skips_diagnostics_for_both_deployment_modes(self):
         _, self.base = self.stack()

@@ -208,13 +208,48 @@ class Checkout(object):
             raise UnreliableAnalysis('could not read the target blob')
         return data
 
-    def check(self, path):
-        return self.git('apply', '--check', '--verbose', '--reject', '--', path)
+    def am_unmerged_paths(self, data):
+        """Find unmerged paths and distinguish them from unstaged edits."""
+        # Check for divergence separately. Even with --check, git apply
+        # --index can restore a missing worktree file. --cached leaves it alone.
+        # A deletion can reverse cleanly in the index while the file remains
+        # untracked on disk. Include individual paths even in new directories.
+        code, status = self.git('status', '--porcelain=v1', '-z', '--no-renames',
+                                '--untracked-files=all')
+        if code:
+            raise UnreliableAnalysis('could not check the git am index')
+        unmerged, modified = set(), set()
+        for entry in status.split(b'\0'):
+            if not entry:
+                continue
+            # Porcelain v1 uses XY followed by a space and the raw path.
+            flags, path = entry[:2], entry[3:]
+            if b'U' in flags or flags in (b'AA', b'DD'):
+                unmerged.add(path.decode('utf-8'))
+            elif flags[1:] != b' ':
+                modified.add(path)
+        if modified:
+            for patch in parse_file_patches(data):
+                for path in (patch.old_path, patch.new_path):
+                    if path and path.encode('utf-8') in modified:
+                        raise UnreliableAnalysis(
+                            'the worktree does not match the index for a patched path'
+                        )
+        return unmerged
 
-    def reverse_check(self, path):
+    def check(self, path, cached=False):
+        args = ['apply', '--check', '--verbose', '--reject']
+        if cached:
+            args.append('--cached')
+        return self.git(*(args + ['--', path]))
+
+    def reverse_check(self, path, cached=False):
+        args = ['apply', '--reverse', '--check']
+        if cached:
+            args.append('--cached')
         code, _ = self.execute(
             ['sh', '-c', 'exec "$@" >/dev/null 2>&1', 'sastre-reverse'] +
-            self._git + ['apply', '--reverse', '--check', '--', path]
+            self._git + args + ['--', path]
         )
         return code == 0
 
@@ -387,14 +422,17 @@ class ConflictSuggestions(object):
                 if not failures:
                     return
                 raise UnreliableAnalysis('the failing patch is unavailable')
-            # Probe in the C locale even if the deployment error is localized.
-            # A three-way merge can already have markers in the worktree.
-            if not failures or 'CONFLICT (' not in output:
-                if checkout.reverse_check(path):
+            # Unmerged entries have no stage zero for --cached to check.
+            # Use their paths and the pre-merge HEAD, never conflict markers.
+            unmerged = checkout.am_unmerged_paths(data) if am else None
+            if unmerged:
+                failures = {name: set() for name in unmerged}
+            elif not failures or 'CONFLICT (' not in output:
+                if checkout.reverse_check(path, cached=am):
                     self.conflict = True
                     self.observations.add('the reverse check indicates that the patch is already applied')
                     return
-                _, checked = checkout.check(path)
+                _, checked = checkout.check(path, cached=am)
                 checked_failures = failed_hunks(as_text(checked))
                 for filename, offsets in checked_failures.items():
                     failures[filename].update(offsets)
